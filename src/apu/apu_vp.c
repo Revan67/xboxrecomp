@@ -103,21 +103,29 @@ static float attenuate(uint16_t vol)
  * Voice register accessors (read/write voice struct in RAM)
  * ============================================================ */
 
+static uint32_t *voice_word(MCPXAPUState *d, uint16_t voice_handle, hwaddr offset)
+{
+    uint8_t *base = d->voice_memory ? d->voice_memory : g_apu_ram_ptr;
+    size_t size = d->voice_memory ? d->voice_memory_size : 64u * 1024u * 1024u;
+    uint64_t address = (uint64_t)d->regs[NV_PAPU_VPVADDR]
+                     + (uint64_t)voice_handle * NV_PAVS_SIZE + offset;
+    if (!base || voice_handle >= MCPX_HW_MAX_VOICES || (address & 3)
+            || address > size || size - (size_t)address < sizeof(uint32_t)) return NULL;
+    return (uint32_t *)(base + (size_t)address);
+}
+
 static uint32_t voice_get_mask(MCPXAPUState *d, uint16_t voice_handle,
                                hwaddr offset, uint32_t mask)
 {
-    hwaddr voice = d->regs[NV_PAPU_VPVADDR] + voice_handle * NV_PAVS_SIZE;
-    return (ldl_le_phys(address_space_memory, voice + offset) & mask) >>
-           ctz32(mask);
+    uint32_t *word = voice_word(d, voice_handle, offset);
+    return word ? (*word & mask) >> ctz32(mask) : 0;
 }
 
 static void voice_set_mask(MCPXAPUState *d, uint16_t voice_handle,
                            hwaddr offset, uint32_t mask, uint32_t val)
 {
-    hwaddr voice = d->regs[NV_PAPU_VPVADDR] + voice_handle * NV_PAVS_SIZE;
-    uint32_t v = ldl_le_phys(address_space_memory, voice + offset) & ~mask;
-    stl_le_phys(address_space_memory, voice + offset,
-                v | ((val << ctz32(mask)) & mask));
+    uint32_t *word = voice_word(d, voice_handle, offset);
+    if (word) *word = (*word & ~mask) | ((val << ctz32(mask)) & mask);
 }
 
 /* ============================================================
@@ -1172,6 +1180,10 @@ static void voice_process(MCPXAPUState *d,
 void mcpx_apu_vp_frame(MCPXAPUState *d,
                         float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME])
 {
+    static int trace_audio = -1;
+    static unsigned trace_frames;
+    if (trace_audio < 0) trace_audio = getenv("RECOMP_AUDIO_TRACE") != NULL;
+    unsigned active_voices = 0, stream_voices = 0, paused_voices = 0;
     memset(d->vp.sample_buf, 0, sizeof(d->vp.sample_buf));
 
     for (int list = 0; list < 3; list++) {
@@ -1196,11 +1208,25 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
                                 NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE)) {
                 fe_method(d, SE2FE_IDLE_VOICE, v);
             } else {
+                if (trace_audio) {
+                    ++active_voices;
+                    stream_voices += voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT,
+                                                   NV_PAVS_VOICE_CFG_FMT_DATA_TYPE) != 0;
+                    paused_voices += voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE,
+                                                   NV_PAVS_VOICE_PAR_STATE_PAUSED) != 0;
+                }
                 /* Process voice directly (single-threaded) */
                 voice_process(d, mixbins, d->vp.sample_buf, v, list);
             }
             d->regs[current] = d->regs[next];
         }
+    }
+
+    if (trace_audio && trace_frames++ % 1500 == 0) {
+        fprintf(stderr, "[APU-VOICE] active=%u streams=%u paused=%u heads=%04X/%04X/%04X table=%08X sge=%08X ssl=%08X\n",
+                active_voices, stream_voices, paused_voices,
+                d->regs[NV_PAPU_TVL2D], d->regs[NV_PAPU_TVL3D], d->regs[NV_PAPU_TVLMP],
+                d->regs[NV_PAPU_VPVADDR], d->regs[NV_PAPU_VPSGEADDR], d->regs[NV_PAPU_VPSSLADDR]);
     }
 
     /* VP monitor output */

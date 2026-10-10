@@ -467,6 +467,9 @@ struct MCPXAPUState {
 
     MemoryRegion *ram;
     uint8_t *ram_ptr;
+    /* Explicit voice-table DMA backing; never inferred from masked low RAM. */
+    uint8_t *voice_memory;
+    size_t voice_memory_size;
     MemoryRegion mmio;
 
     MCPXAPUVPState vp;
@@ -498,6 +501,9 @@ struct MCPXAPUState {
     struct {
         McpxApuDebugMonitorPoint point;
         int16_t frame_buf[256][2];
+        bool guest_frame_ready;
+        int16_t pending_pcm[2048][2];
+        unsigned pending_samples;
         void *stream; /* SDL_AudioStream* - stubbed */
         int queued_bytes_low, queued_bytes_high;
     } monitor;

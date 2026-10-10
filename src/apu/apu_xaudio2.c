@@ -9,6 +9,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 #include "apu_xaudio2.h"
 
 /* The XAudio2 backend is Windows-only. On Linux all xa2_* functions are
@@ -138,6 +139,26 @@ int xa2_submit_samples(const int16_t *samples, int num_samples)
     if (!g_xa2_initialized || !g_xa2_source) return 0;
 
     IXAudio2SourceVoice_GetState(g_xa2_source, &state, XAUDIO2_VOICE_NOSAMPLESPLAYED);
+    if (getenv("RECOMP_AUDIO_TRACE")) {
+        static unsigned attempts, full, empty;
+        static LARGE_INTEGER frequency, first, previous;
+        static long long max_gap_us;
+        LARGE_INTEGER now;
+        if (!frequency.QuadPart) QueryPerformanceFrequency(&frequency);
+        QueryPerformanceCounter(&now);
+        if (!first.QuadPart) first = now;
+        if (previous.QuadPart) {
+            long long gap = (now.QuadPart - previous.QuadPart) * 1000000 / frequency.QuadPart;
+            if (gap > max_gap_us) max_gap_us = gap;
+        }
+        previous = now;
+        full += state.BuffersQueued >= XA2_NUM_BUFS;
+        empty += state.BuffersQueued == 0;
+        if (++attempts % 50 == 0)
+            fprintf(stderr, "[XA2-QUEUE] attempts=%u full=%u empty=%u queued=%u span_ms=%lld max_gap_us=%lld\n",
+                    attempts, full, empty, state.BuffersQueued,
+                    (now.QuadPart - first.QuadPart) * 1000 / frequency.QuadPart, max_gap_us);
+    }
     if ((int)state.BuffersQueued >= XA2_NUM_BUFS) return 0;
 
     idx = g_xa2_next_buf;

@@ -470,8 +470,11 @@ class FunctionTranslator:
                 raw_prefix = self._read_func_bytes(start, original_end)
                 if not raw_prefix:
                     continue
-                prefix = self.disasm.disassemble_function(
-                    raw_prefix, start, original_end)
+                # Follow direct branches around inline tables. A linear
+                # decode may stop inside table bytes before it ever sees
+                # the backward-copy dispatch that crosses the old boundary.
+                prefix = self.disasm.disassemble_cfg(
+                    raw_prefix, start, original_end, {start})
                 bridges = {
                     insn.jump_target
                     for insn in prefix
@@ -483,7 +486,22 @@ class FunctionTranslator:
                     and insn.operands and insn.operands[0].type == "mem"
                     and insn.operands[0].mem_index
                     for insn in prefix)
-                if not bridges or not has_indexed_jump:
+                # A truncated copy routine can reach its weakly seeded tail
+                # solely through an indexed table, with no direct branch
+                # crossing the old boundary. That is still explicit CFG
+                # ownership evidence, not permission to absorb other entries.
+                table_bridge = any(
+                    target >= original_end
+                    for insn in prefix
+                    if (insn.is_jump and insn.jump_target is None
+                        and insn.operands and insn.operands[0].type == "mem"
+                        and insn.operands[0].mem_index
+                        and not insn.operands[0].mem_base
+                        and insn.operands[0].mem_scale == 4
+                        and start <= insn.operands[0].mem_disp < upper)
+                    for target in self._read_local_jump_table(
+                        insn.operands[0].mem_disp, start, upper))
+                if not has_indexed_jump or (not bridges and not table_bridge):
                     continue
 
                 stop_addresses = {
@@ -508,6 +526,61 @@ class FunctionTranslator:
                     "jump_tables": jump_tables,
                 }
 
+        self._recover_biased_table_functions()
+
+    def _recover_biased_table_functions(self):
+        """Recover indexed branches whose base is not the first used slot.
+
+        CRT copy routines use slots 1..3 for alignment and -3..-1 for tails.
+        Slot zero may contain instruction bytes, not a code pointer. Linear
+        decoding then mistakes the table for instructions and can truncate
+        the function before its backward-copy arms. Never extend across the
+        next known function entry, even when that entry is a weak seed.
+        """
+        starts = sorted(self.func_db)
+        for index, start in enumerate(starts):
+            if start in self._recovered_cfg or start in self.owned_function_starts:
+                continue
+            info = self.func_db[start]
+            end = info.get("end", start)
+            upper = end
+            if index + 1 < len(starts):
+                following = starts[index + 1]
+                if (end < following and info.get("section") ==
+                        self.func_db[following].get("section")):
+                    upper = following
+            raw = self._read_func_bytes(start, end)
+            if not raw:
+                continue
+            prefix = self.disasm.disassemble_cfg(raw, start, end, {start})
+            biased = False
+            for insn in prefix:
+                if (not insn.is_jump or insn.jump_target is not None
+                        or not insn.operands):
+                    continue
+                op = insn.operands[0]
+                if (op.type != "mem" or op.mem_base or not op.mem_index
+                        or op.mem_scale != 4 or not start <= op.mem_disp < upper):
+                    continue
+                offset = va_to_file_offset(op.mem_disp)
+                if offset is None or offset + 4 > len(self.xbe_data):
+                    continue
+                first = struct.unpack_from('<I', self.xbe_data, offset)[0]
+                if (not start <= first < upper and
+                        self._read_local_jump_table(op.mem_disp, start, upper)):
+                    biased = True
+                    break
+            if not biased:
+                continue
+            recovered = self._recover_cfg(start, upper, (), set())
+            if recovered:
+                instructions, tables, _ = recovered
+                self._recovered_cfg[start] = {
+                    "end": max(insn.end_address for insn in instructions),
+                    "instructions": instructions,
+                    "jump_tables": tables,
+                }
+
     def _recover_cfg(self, start, upper, bridge_targets, stop_addresses):
         """Decode direct CFG edges and local indexed-table destinations."""
         raw_bytes = self._read_func_bytes(start, upper)
@@ -527,7 +600,8 @@ class FunctionTranslator:
                 if not insn.operands or insn.operands[0].type != "mem":
                     continue
                 operand = insn.operands[0]
-                if not operand.mem_index or operand.mem_base:
+                if (not operand.mem_index or operand.mem_base
+                        or operand.mem_scale != 4):
                     continue
                 table_va = operand.mem_disp
                 if not (start <= table_va < upper):
@@ -605,6 +679,13 @@ class FunctionTranslator:
 
         backward = scan(-1, 1)
         forward = scan(1, 0)
+        # An alignment dispatch can only use indices 1..3: the bytes in
+        # unused slot zero need not be a pointer. Require a contiguous pair
+        # of local destinations; never search past additional invalid slots.
+        if not forward:
+            positive = scan(1, 1)
+            if len(positive) >= 2:
+                forward = positive
         if len(backward) + len(forward) < 2:
             return []
         backward.reverse()
@@ -719,6 +800,8 @@ class FunctionTranslator:
                         self.disasm.disassemble_function(raw_bytes, start, end))
         if not instructions:
             return [], []
+
+        self.lifter.local_instruction_starts = {i.address for i in instructions}
 
         # Addresses this function loads as immediates into a register and
         # then jumps to. `mov ebx, 0x3A0DC; ... ; jmp ebx` is a continuation

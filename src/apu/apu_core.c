@@ -55,7 +55,7 @@ void mcpx_debug_begin_frame(void) {}
 void mcpx_debug_end_frame(void) {}
 
 /* ============================================================
- * IRQ handling (stubbed - no PCI bus in standalone)
+ * IRQ status / standalone level-triggered interrupt source
  * ============================================================ */
 
 static void update_irq(MCPXAPUState *d)
@@ -67,13 +67,30 @@ static void update_irq(MCPXAPUState *d)
         ((d->regs[NV_PAPU_ISTS] & ~NV_PAPU_ISTS_GINTSTS) &
          d->regs[NV_PAPU_IEN])) {
         qatomic_or(&d->regs[NV_PAPU_ISTS], NV_PAPU_ISTS_GINTSTS);
-        /* In standalone mode we don't raise a PCI IRQ; the game's kernel
-         * stub will poll ISTS directly or we'll signal via a flag. */
-        pci_irq_assert(PCI_DEVICE(d));
     } else {
         qatomic_and(&d->regs[NV_PAPU_ISTS], ~NV_PAPU_ISTS_GINTSTS);
-        pci_irq_deassert(PCI_DEVICE(d));
     }
+}
+
+int mcpx_apu_irq_pending(void *opaque)
+{
+    MCPXAPUState *d = (MCPXAPUState *)opaque;
+    if (!d) return 0;
+    qemu_mutex_lock(&d->lock);
+    update_irq(d);
+    d->set_irq = false;
+    int asserted = (qatomic_read(&d->regs[NV_PAPU_ISTS]) & NV_PAPU_ISTS_GINTSTS) != 0;
+    qemu_mutex_unlock(&d->lock);
+    return asserted;
+}
+
+void mcpx_apu_set_voice_memory(MCPXAPUState *d, uint8_t *base, size_t size)
+{
+    if (!d) return;
+    qemu_mutex_lock(&d->lock);
+    d->voice_memory = base;
+    d->voice_memory_size = base ? size : 0;
+    qemu_mutex_unlock(&d->lock);
 }
 
 /* ============================================================
@@ -273,106 +290,110 @@ void mcpx_apu_monitor_frame(MCPXAPUState *d)
     if ((d->ep_frame_div + 1) % 8) {
         return;
     }
-
-    /* XAudio2 path: render and submit a buffer */
-    if (xa2_is_active()) {
-        int buf_size = xa2_get_buffer_size();
-        int16_t xa2_tmp[1024][2];  /* matches XA2_BUF_SAMPLES max */
-        int remaining = buf_size;
-        int out_offset = 0;
-
-        while (remaining > 0) {
-            int chunk = (remaining < MIXER_FRAME_SAMPLES) ? remaining : MIXER_FRAME_SAMPLES;
-            memset(d->monitor.frame_buf, 0, sizeof(d->monitor.frame_buf));
-
-            if (g_test_tone.active && !g_audio_muted) {
-                for (int i = 0; i < chunk; i++) {
-                    int16_t s = (int16_t)(sin(g_test_tone.phase) * g_test_tone.amplitude);
-                    d->monitor.frame_buf[i][0] = s;
-                    d->monitor.frame_buf[i][1] = s;
-                    g_test_tone.phase += g_test_tone.phase_inc;
-                    if (g_test_tone.phase >= 2.0 * M_PI)
-                        g_test_tone.phase -= 2.0 * M_PI;
-                }
-            }
-
-            if (!g_audio_muted)
-                mixer_render(d->monitor.frame_buf, chunk);
-
-            memcpy(xa2_tmp + out_offset, d->monitor.frame_buf, chunk * 2 * sizeof(int16_t));
-            out_offset += chunk;
-            remaining -= chunk;
-        }
-
-        xa2_submit_samples((const int16_t *)xa2_tmp, buf_size);
+    int use_xa2 = xa2_is_active();
+    if (!use_xa2 && !g_waveout.initialized) {
+        d->monitor.pending_samples = 0;
+        d->monitor.guest_frame_ready = false;
+        memset(d->monitor.frame_buf, 0, sizeof(d->monitor.frame_buf));
         return;
     }
+    int target = use_xa2 ? xa2_get_buffer_size() : WAVEOUT_BUF_SAMPLES;
+    if (target <= 0 || target > WAVEOUT_BUF_SAMPLES
+            || target % MIXER_FRAME_SAMPLES) return;
 
-    if (!g_waveout.initialized) return;
-
-    int idx = g_waveout.next_buf;
-    WAVEHDR *hdr = &g_waveout.hdrs[idx];
-
-    /* Wait if this buffer is still playing (with timeout) */
-    int wait_loops = 0;
-    while (!(hdr->dwFlags & WHDR_DONE) && (hdr->dwFlags & WHDR_INQUEUE)) {
-        qemu_mutex_unlock(&d->lock);
-        Sleep(1);
-        qemu_mutex_lock(&d->lock);
-        if (++wait_loops > 50) break;
+    int trace_audio = getenv("RECOMP_AUDIO_TRACE") != NULL;
+    int guest_peak = 0;
+    if (trace_audio && d->monitor.guest_frame_ready) {
+        for (int i = 0; i < MIXER_FRAME_SAMPLES; ++i) for (int channel = 0; channel < 2; ++channel) {
+            int sample = d->monitor.frame_buf[i][channel];
+            int magnitude = sample < 0 ? -sample : sample;
+            if (magnitude > guest_peak) guest_peak = magnitude;
+        }
     }
-
-    /* Fill the large waveOut buffer by rendering multiple 256-sample frames */
-    int16_t *out = (int16_t *)g_waveout.bufs[idx];
-    int remaining = WAVEOUT_BUF_SAMPLES;
-    int out_offset = 0;
-
-    while (remaining > 0) {
-        int chunk = (remaining < MIXER_FRAME_SAMPLES) ? remaining : MIXER_FRAME_SAMPLES;
-
+    /* Eight VP/DSP subframes produce exactly 256 stereo samples. Preserve
+     * that output; only the lightweight mixer/test-tone path starts silent.
+     * Never synthesize 1024/2048 samples for every 256-sample APU interval. */
+    if (!d->monitor.guest_frame_ready || g_audio_muted)
         memset(d->monitor.frame_buf, 0, sizeof(d->monitor.frame_buf));
+    d->monitor.guest_frame_ready = false;
+    if (g_test_tone.active && !g_audio_muted) {
+        for (int i = 0; i < MIXER_FRAME_SAMPLES; ++i) {
+            int16_t sample = (int16_t)(sin(g_test_tone.phase) * g_test_tone.amplitude);
+            d->monitor.frame_buf[i][0] = sample;
+            d->monitor.frame_buf[i][1] = sample;
+            g_test_tone.phase += g_test_tone.phase_inc;
+            if (g_test_tone.phase >= 2.0 * M_PI) g_test_tone.phase -= 2.0 * M_PI;
+        }
+    }
+    if (!g_audio_muted) mixer_render(d->monitor.frame_buf, MIXER_FRAME_SAMPLES);
+    /* A backend change must not carry an oversized partial block across. */
+    if (d->monitor.pending_samples > (unsigned)(target - MIXER_FRAME_SAMPLES))
+        d->monitor.pending_samples = 0;
+    memcpy(d->monitor.pending_pcm + d->monitor.pending_samples,
+           d->monitor.frame_buf, sizeof(d->monitor.frame_buf));
+    d->monitor.pending_samples += MIXER_FRAME_SAMPLES;
+    /* VP debug monitoring accumulates into slices, so clear only after the
+     * completed block has been copied, before the next eight subframes. */
+    memset(d->monitor.frame_buf, 0, sizeof(d->monitor.frame_buf));
+    if (d->monitor.pending_samples < (unsigned)target) return;
 
-        /* Test tone (skip if muted) */
-        if (g_test_tone.active && !g_audio_muted) {
-            for (int i = 0; i < chunk; i++) {
-                int16_t s = (int16_t)(sin(g_test_tone.phase) * g_test_tone.amplitude);
-                d->monitor.frame_buf[i][0] = s;
-                d->monitor.frame_buf[i][1] = s;
-                g_test_tone.phase += g_test_tone.phase_inc;
-                if (g_test_tone.phase >= 2.0 * M_PI)
-                    g_test_tone.phase -= 2.0 * M_PI;
+    int submitted = 0;
+    if (use_xa2) {
+        submitted = xa2_submit_samples((const int16_t *)d->monitor.pending_pcm, target);
+    } else {
+        int idx = g_waveout.next_buf;
+        WAVEHDR *hdr = &g_waveout.hdrs[idx];
+        int wait_loops = 0;
+        while (!(hdr->dwFlags & WHDR_DONE) && (hdr->dwFlags & WHDR_INQUEUE)) {
+            qemu_mutex_unlock(&d->lock);
+            Sleep(1);
+            qemu_mutex_lock(&d->lock);
+            if (++wait_loops > 50) break;
+        }
+        /* Do not overwrite a buffer still owned by the audio device. */
+        if (!(hdr->dwFlags & WHDR_INQUEUE) || (hdr->dwFlags & WHDR_DONE)) {
+            memcpy(g_waveout.bufs[idx], d->monitor.pending_pcm, sizeof(g_waveout.bufs[idx]));
+            hdr->dwFlags &= ~WHDR_DONE;
+            submitted = waveOutWrite(g_waveout.hwo, hdr, sizeof(WAVEHDR)) == MMSYSERR_NOERROR;
+            if (submitted) {
+                g_waveout.next_buf = (idx + 1) % WAVEOUT_NUM_BUFS;
+                g_waveout.frames_written++;
             }
         }
-
-        /* Mix software voices (skip if muted) */
-        if (!g_audio_muted)
-            mixer_render(d->monitor.frame_buf, chunk);
-
-        /* Copy to waveOut buffer */
-        memcpy(out + out_offset * 2, d->monitor.frame_buf, chunk * 2 * sizeof(int16_t));
-        out_offset += chunk;
-        remaining -= chunk;
     }
-
-    /* Submit to waveOut */
-    hdr->dwFlags &= ~WHDR_DONE;
-    waveOutWrite(g_waveout.hwo, hdr, sizeof(WAVEHDR));
-
-    g_waveout.next_buf = (idx + 1) % WAVEOUT_NUM_BUFS;
-    g_waveout.frames_written++;
+    if (trace_audio) {
+        static unsigned deliveries;
+        if (deliveries++ % 50 == 0) {
+            int output_peak = 0;
+            for (int i = 0; i < target; ++i) for (int channel = 0; channel < 2; ++channel) {
+                int sample = d->monitor.pending_pcm[i][channel];
+                int magnitude = sample < 0 ? -sample : sample;
+                if (magnitude > output_peak) output_peak = magnitude;
+            }
+            fprintf(stderr,"[AUDIO] guest_peak=%d output_peak=%d mixer_voices=%d muted=%d submitted=%d samples=%d sectl=%08X fectl=%08X\n",
+                    guest_peak,output_peak,g_mixer_active_count,g_audio_muted,submitted,target,
+                    qatomic_read(&d->regs[NV_PAPU_SECTL]), qatomic_read(&d->regs[NV_PAPU_FECTL]));
+            fprintf(stderr,"[APU-IRQ] ien=%08X ists=%08X pending=%d method=%08X argument=%08X\n",
+                    qatomic_read(&d->regs[NV_PAPU_IEN]), qatomic_read(&d->regs[NV_PAPU_ISTS]),
+                    d->set_irq, qatomic_read(&d->regs[NV_PAPU_FEDECMETH]),
+                    qatomic_read(&d->regs[NV_PAPU_FEDECPARAM]));
+        }
+    }
+    d->monitor.pending_samples = 0;
 }
 
 /* ============================================================
  * Throttle (timing control for frame pacing)
  * ============================================================ */
 
-static void throttle(MCPXAPUState *d)
+static void throttle(MCPXAPUState *d, HANDLE frame_wake)
 {
     if (d->ep_frame_div % 8) {
         return;
     }
 
     int64_t now_us = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
+    int64_t started_us = now_us;
 
     if (d->next_frame_time_us == 0 ||
         now_us - d->next_frame_time_us > EP_FRAME_US) {
@@ -381,16 +402,29 @@ static void throttle(MCPXAPUState *d)
 
     while (!d->pause_requested) {
         now_us = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
-        int64_t remaining_ms = (d->next_frame_time_us - now_us) / 1000;
-        if (remaining_ms > 0) {
-            qemu_cond_timedwait(&d->cond, &d->lock, (int)remaining_ms);
-        } else {
-            break;
+        int64_t remaining_us = d->next_frame_time_us - now_us;
+        if (remaining_us <= 0) break;
+        if (frame_wake) {
+            LARGE_INTEGER delay;
+            delay.QuadPart = -remaining_us * 10; /* relative 100-ns units */
+            if (SetWaitableTimer(frame_wake, &delay, 0, NULL, NULL, FALSE)) {
+                /* Never block device/ISR register access behind the wait.
+                 * Scheduled for at most one 256-sample interval (~5.3 ms),
+                 * with a bounded 20-ms failure timeout. Shutdown/pause is
+                 * checked again immediately afterward. */
+                qemu_mutex_unlock(&d->lock);
+                DWORD result = WaitForSingleObject(frame_wake, 20);
+                qemu_mutex_lock(&d->lock);
+                if (result == WAIT_OBJECT_0) continue;
+            }
         }
+        /* Fallback for hosts without a high-resolution waitable timer. */
+        if (remaining_us < 1000) break;
+        qemu_cond_timedwait(&d->cond, &d->lock, (int)(remaining_us / 1000));
     }
     d->next_frame_time_us += EP_FRAME_US;
 
-    d->sleep_acc_us += (int)(qemu_clock_get_us(QEMU_CLOCK_REALTIME) - now_us);
+    d->sleep_acc_us += (int)(qemu_clock_get_us(QEMU_CLOCK_REALTIME) - started_us);
 }
 
 /* ============================================================
@@ -421,6 +455,7 @@ static void se_frame(MCPXAPUState *d)
 
     mcpx_apu_vp_frame(d, mixbins);
     mcpx_apu_dsp_frame(d, mixbins);
+    d->monitor.guest_frame_ready = true;
     mcpx_apu_monitor_frame(d);
 
     d->ep_frame_div++;
@@ -435,6 +470,11 @@ static void se_frame(MCPXAPUState *d)
 static void *mcpx_apu_frame_thread(void *arg)
 {
     MCPXAPUState *d = MCPX_APU_DEVICE(arg);
+    HANDLE frame_wake = NULL;
+    if (!getenv("RECOMP_APU_COARSE_WAIT"))
+        frame_wake = CreateWaitableTimerExW(NULL, NULL, 0x00000002u,
+                                          TIMER_ALL_ACCESS); /* HIGH_RESOLUTION */
+    fprintf(stderr, "[APU] pacing: %s\n", frame_wake ? "high-resolution wait" : "condition-variable fallback");
     qemu_mutex_lock(&d->lock);
 
     while (!qatomic_read(&d->exiting)) {
@@ -449,7 +489,15 @@ static void *mcpx_apu_frame_thread(void *arg)
         /* Always run the audio output loop — the software mixer and test tone
          * need continuous frame delivery regardless of APU register state.
          * The VP/DSP pipeline (se_frame) only runs when registers allow it. */
-        throttle(d);
+        throttle(d, frame_wake);
+
+        /* Publish device-generated notification/trap status even while VP
+         * processing is blocked. Guest execution belongs to the kernel's
+         * guest-stack thread, never to this lock-owning audio thread. */
+        if (d->set_irq) {
+            update_irq(d);
+            d->set_irq = false;
+        }
 
         int xcntmode = GET_MASK(qatomic_read(&d->regs[NV_PAPU_SECTL]),
                                 NV_PAPU_SECTL_XCNTMODE);
@@ -463,12 +511,14 @@ static void *mcpx_apu_frame_thread(void *arg)
             se_frame(d);
         } else {
             /* Lightweight: just monitor frame (test tone + software mixer) */
+            d->monitor.guest_frame_ready = false;
             mcpx_apu_monitor_frame(d);
             d->ep_frame_div++;
         }
     }
 
     qemu_mutex_unlock(&d->lock);
+    if (frame_wake) CloseHandle(frame_wake);
     return NULL;
 }
 

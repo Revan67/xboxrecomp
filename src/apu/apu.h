@@ -6,6 +6,7 @@
 #pragma once
 
 #include <stdint.h>
+#include <stddef.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -26,6 +27,14 @@ uint64_t mcpx_apu_mmio_read(MCPXAPUState *d, uint64_t addr, unsigned int size);
 
 /* MMIO write to APU register space (addr is offset from 0xFE800000). */
 void mcpx_apu_mmio_write(MCPXAPUState *d, uint64_t addr, uint64_t val, unsigned int size);
+
+/* Poll the level-triggered device interrupt. Releases the APU lock before
+ * returning; the caller may then invoke a registered guest ISR. */
+int mcpx_apu_irq_pending(void *opaque);
+
+/* Bind the physical-offset-indexed voice-table bank before guest execution.
+ * NULL restores the standalone low-RAM default. Other DMA domains are unchanged. */
+void mcpx_apu_set_voice_memory(MCPXAPUState *d, uint8_t *base, size_t size);
 
 /* Play a 440Hz test tone through the APU pipeline to verify audio output.
  * Directly programs a voice without going through DirectSound. */

@@ -1,15 +1,10 @@
 /*
- * Read-only survey of the pushbuffer a title submits.
+ * Incremental pushbuffer consumer and optional method survey.
  *
- * The title builds NV2A commands in guest RAM and advances DMA_PUT; nothing
- * here executes them, so the framebuffer stays black however far the game
- * gets. Before any of that can be made to draw, the question is what it
- * actually asks for -- which methods, on which object classes, how many of
- * them -- because that is the difference between "the existing PGRAPH
- * translator nearly covers this" and "this needs a real one".
- *
- * Purely a reader: it walks the buffer and counts, and never writes to guest
- * memory or to the GPU state. Enabled with RECOMP_PB_SCAN.
+ * RECOMP_PB_SCAN enables inventory; RECOMP_PB_EXEC also dispatches methods.
+ * The caller publishes returned GET only after consumption. Addresses are
+ * physical offsets in the runtime's contiguous RAM view. This is not yet a
+ * complete multi-channel PFIFO/DMA-instance model.
  *
  * Pushbuffer encoding (NV20/NV2A), one dword per command header:
  *   (w & 0xE0030003) == 0x00000000  increasing methods
@@ -25,6 +20,8 @@
 #include <stddef.h>   /* ptrdiff_t */
 #include <stdlib.h>
 #include <string.h>
+#include "kernel.h"
+#include "nv2a_push_stream.h"
 
 extern ptrdiff_t xbox_GetMemoryOffset(void);
 
@@ -98,7 +95,9 @@ static const struct { uint32_t m; const char *name; } NV097_NAMES[] = {
     { 0x1D8C, "SET_CLEAR_DEPTH" },
     { 0x1D90, "SET_COLOR_CLEAR_VALUE" },
     { 0x1D94, "CLEAR_SURFACE" },
-    { 0x1D6C, "SET_ZSTENCIL_CLEAR" },
+    { 0x01A4, "SET_CONTEXT_DMA_SEMAPHORE" },
+    { 0x1D6C, "SET_SEMAPHORE_OFFSET" },
+    { 0x1D70, "BACK_END_WRITE_SEMAPHORE_RELEASE" },
     { 0x0B80, "SET_TRANSFORM_PROGRAM" },
     { 0x0B00, "SET_TRANSFORM_CONSTANT" },
     { 0x1720, "SET_VERTEX_DATA_ARRAY_OFFSET" },
@@ -144,60 +143,47 @@ void nv2a_pb_scan_report(void)
     fflush(stderr);
 }
 
-void nv2a_pb_scan(uint32_t start_va, uint32_t end_va)
+static int stream_read(void *context, uint32_t physical, uint32_t *word)
 {
-    const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
-    uint32_t va = start_va;
-    uint32_t words = 0, jumps = 0, unknown = 0;
+    (void)context;
+    if ((physical & 3u) || (uint64_t)physical + 4 > XBOX_CONTIG_SIZE) return 0;
+    *word = *(const volatile uint32_t *)((uintptr_t)xbox_GetMemoryOffset()
+                                       + XBOX_CONTIG_BASE + physical);
+    ++s_tot_words;
+    return 1;
+}
 
-    if (s_exec_enabled < 0)
-        s_exec_enabled = getenv("RECOMP_PB_EXEC") != NULL;
-    if (!(getenv("RECOMP_PB_SCAN") || s_exec_enabled) || end_va <= start_va)
-        return;
-    if (end_va - start_va > 0x400000u)        /* a sane single-frame bound */
-        end_va = start_va + 0x400000u;
+static void stream_method(void *context, uint32_t subch, uint32_t method,
+                          uint32_t param)
+{
+    Nv2aPushStream *stream = (Nv2aPushStream *)context;
+    note(subch, method);
+    if (getenv("RECOMP_PB_METHOD_TRACE"))
+        fprintf(stderr, "[PBTRACE] va=0x%08X subch=%u method=0x%04X param=0x%08X\n",
+                XBOX_CONTIG_BASE + stream->get, subch, method, param);
+    if (s_exec_enabled) nv2a_pb_exec_method(subch, method, param);
+}
 
-    while (va < end_va && words < 0x100000u) {
-        uint32_t w = *(const uint32_t *)(mem + va);
-        va += 4;
-        words++;
-
-        if ((w & 3u) == 1u || (w & 0xE0000003u) == 0x20000000u) {
-            jumps++;
-            break;                            /* a jump ends this segment */
-        }
-        if ((w & 3u) == 2u || (w & 0xFFFF0003u) == 0x00020000u)
-            continue;
-        if ((w & 0x00030003u) == 0u) {
-            uint32_t count  = (w >> 18) & 0x7FFu;
-            uint32_t subch  = (w >> 13) & 7u;
-            uint32_t method =  w & 0x1FFCu;
-            int noninc = (w & 0xE0000000u) == 0x40000000u;
-
-            for (uint32_t i = 0; i < count && va < end_va; i++) {
-                uint32_t m = noninc ? method : method + i * 4;
-                uint32_t param = *(const uint32_t *)(mem + va);
-                note(subch, m);
-                if (getenv("RECOMP_PB_METHOD_TRACE"))
-                    fprintf(stderr,
-                            "  [PBTRACE] va=0x%08X subch=%u method=0x%04X"
-                            " param=0x%08X\n",
-                            va, subch, m, param);
-                /* Same walk, two consumers: the survey counts, the executor
-                 * acts. Keeping them on one decode means they can never
-                 * disagree about what the stream said. */
-                if (s_exec_enabled)
-                    nv2a_pb_exec_method(subch, m, param);
-                va += 4;
-                words++;
-            }
-            continue;
-        }
-        unknown++;
+uint32_t nv2a_pb_consume(uint32_t get, uint32_t put)
+{
+    static Nv2aPushStream stream;
+    static int warned;
+    static unsigned jump_reports;
+    if (s_exec_enabled < 0) s_exec_enabled = getenv("RECOMP_PB_EXEC") != NULL;
+    if (!(getenv("RECOMP_PB_SCAN") || s_exec_enabled)) return get;
+    uint32_t before_jumps = stream.jumps;
+    uint32_t consumed = nv2a_push_run(&stream, get, put, XBOX_CONTIG_SIZE,
+                                     65536, &stream, stream_read, stream_method);
+    if (stream.jumps >= before_jumps) s_tot_jumps += stream.jumps - before_jumps;
+    if (stream.jumps != before_jumps && getenv("RECOMP_PUSH_TRACE") && jump_reports++ < 4)
+        fprintf(stderr, "[PB] consumed GET=%08X PUT=%08X jumps=%u backwards=%u\n",
+                consumed, put, stream.jumps, stream.backwards_jumps);
+    if (stream.fault && !warned) {
+        warned = 1;
+        ++s_tot_unknown;
+        fprintf(stderr, "[PB] command stream fault at GET=%08X PUT=%08X; "
+                        "unconsumed commands not acknowledged\n", consumed, put);
     }
-
-    s_tot_words += words;
-    s_tot_unknown += unknown;
-    s_tot_jumps += jumps;
     s_tot_segments++;
+    return consumed;
 }

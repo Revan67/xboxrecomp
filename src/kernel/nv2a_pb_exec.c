@@ -12,9 +12,10 @@
  * into the same guest framebuffer the clear writes. Titles draw their UI, HUD
  * and 2D overlays that way, so it is the first geometry to appear. Batches that
  * need a vertex program executed are counted and skipped rather than drawn
- * somewhere wrong -- see raster_batch(). Texturing, depth and vertex programs
- * are still a renderer, not a command decoder; the upgrade path is the D3D11
- * translator in src/nv2a/nv2a_pgraph_d3d11.c.
+ * somewhere wrong -- see raster_batch(). A bounded vertex-program and
+ * register-combiner interpreter now serves the exercised UI/movie path.
+ * Depth/stencil, perspective interpolation and full shader/texture coverage
+ * remain outside this software bring-up renderer.
  *
  * Everything this does not handle is counted and ranked by
  * nv2a_pb_exec_report(), so what remains is a list rather than a guess.
@@ -31,6 +32,11 @@
 #include <string.h>
 #include "kernel.h"   /* XBOX_CONTIG_BASE / XBOX_CONTIG_SIZE */
 #include "xbox_memory_layout.h"   /* xbox_Nv2aFrameCounterFlip */
+#include "nv2a_primitive.h"
+#include "nv2a_fixed_transform.h"
+#include "nv2a_dma_decode.h"
+#include "nv2a_vertex_program.h"
+#include "nv2a_combiner.h"
 /* The swizzle decoder the D3D8 layer already uses -- one implementation of
  * Morton order, not a second one that can disagree with it. */
 #include "../d3d/d3d8_swizzle.h"
@@ -215,18 +221,14 @@ typedef struct {
 #define NV_MAX_INDICES  4096
 #define NV_MAX_INLINE   4096            /* dwords of INLINE_ARRAY per batch */
 
-/* Texture stage 0, decoded from what the title programmed.
- *
- * Only stage 0: it is the only one the dashboard configures, and a stage
- * nothing writes to is a stage nothing can be sampled from. The rest arrive
- * as unhandled methods and are counted as such, which is how the next title
- * that needs them will say so. */
+/* Per-stage texture state decoded from the title's commands. */
 typedef struct {
     uint32_t offset;                    /* guest address of texel (0,0)  */
     uint32_t width, height;             /* from IMAGE_RECT               */
     uint32_t pitch;                     /* bytes per row, from CONTROL1  */
     uint32_t color;                     /* NV097 colour-format code      */
     uint32_t addr_u, addr_v;            /* wrap mode per axis            */
+    uint32_t control;
     int      valid;
 } Texture;
 
@@ -255,7 +257,7 @@ static struct {
      * the time the flip arrives, so dumping the current one dumps the frame
      * that has not been drawn yet -- which is how a correctly rendered
      * sequence came out as 12 black BMPs. */
-    uint32_t drawn_offset;
+    uint32_t drawn_offset, drawn_pitch;
     uint64_t pixels;
     uint32_t pixel_max;   /* brightest value any pixel write carried */
     uint32_t clip_x, clip_w, clip_y, clip_h;
@@ -267,12 +269,24 @@ static struct {
     uint32_t flip_read, flip_write, flip_modulo, flips;
     uint32_t tris_drawn, tris_skipped_offscreen, batches_untransformed;
     uint32_t batches_normalized;
+    uint32_t transform_mode, transform_mode_known, skin_mode;
+    uint32_t composite_written, viewport_written;
+    float composite[16], viewport_offset[4];
+    Nv2aVertexProgram vertex_program;
     /* Why a batch came out flat. "Untextured" has two causes that look
      * identical on screen and want opposite fixes: the batch carried no
      * texture coordinates, or it did and the stage was not usable. */
     uint32_t batches_textured, batches_no_uv, batches_no_tex;
     Texture  tex;
+    Texture extra_tex[3];
+    Nv2aCombiner combiner;
+    unsigned combiner_ready, sample_mask;
 } s_gpu;
+
+static Texture *texture_stage(unsigned stage)
+{
+    return stage ? &s_gpu.extra_tex[stage-1] : &s_gpu.tex;
+}
 
 /* Unhandled methods, ranked. The interesting output is not that something was
  * skipped but which things dominate, because that is the order to implement
@@ -282,9 +296,7 @@ typedef struct { uint32_t method, count, last_param; } PbUnhandled;
 static PbUnhandled s_unhandled[PB_EXEC_MAX_UNHANDLED];
 static int s_unhandled_count;
 
-/* Every texture-stage register, as the title last set it.
- * Texturing is not implemented yet; knowing which formats and sizes a title
- * actually programs is what decides which ones are worth implementing. */
+/* Raw per-stage registers retained for opt-in diagnostic reports. */
 #define NV_TEX_FIRST 0x1B00
 #define NV_TEX_LAST  0x1BFC
 static uint32_t s_tex_reg[(NV_TEX_LAST - NV_TEX_FIRST) / 4 + 1];
@@ -308,9 +320,30 @@ static void record_tex_reg(uint32_t method, uint32_t param)
      * which is nearly all of them, since swizzled is the Xbox default. That
      * left the title's own textures unsampled and every textured quad drawn in
      * flat vertex colour. */
-    s_gpu.tex.valid = s_gpu.tex.offset && s_gpu.tex.width && s_gpu.tex.height
+    s_gpu.tex.valid = (s_gpu.tex.control & 0x40000000) && s_gpu.tex.offset && s_gpu.tex.width && s_gpu.tex.height
                    && (tex_size_from_format(s_gpu.tex.color)
                        || s_gpu.tex.pitch);
+}
+
+/* Each stage owns its format, pitch, dimensions, enable and coordinates. */
+static void update_texture_stage(uint32_t method, uint32_t value)
+{
+    unsigned stage=(method-0x1b00)/64, off=(method-0x1b00)%64;
+    Texture *t=texture_stage(stage);
+    switch(off) {
+    case 0:t->offset=dma_resolve(value);break;
+    case 4:
+        t->color=(value>>8)&255;
+        if(tex_size_from_format(t->color)) {t->width=1u<<((value>>20)&15);t->height=1u<<((value>>24)&15);}
+        break;
+    case 8:t->addr_u=value&15;t->addr_v=(value>>8)&15;break;
+    case 12:t->control=value;break;
+    case 16:t->pitch=value>>16;break;
+    case 28:t->width=value>>16;t->height=value&65535;break;
+    }
+    record_tex_reg(method,value);
+    t->valid=(t->control&0x40000000) && t->offset && t->width && t->height
+        && (tex_size_from_format(t->color) || t->pitch);
 }
 
 /* Every distinct texture a batch was drawn with, and how many batches used it.
@@ -516,7 +549,7 @@ static void dump_surface_bmp(void)
  * for RECOMP_RASTER_TEST. */
 static void raster_triangle(const float a[2], const float b[2],
                             const float c[2], uint32_t argb,
-                            const float uv[3][2]);
+                            const float uv[4][3][2]);
 
 static void clear_surface(uint32_t param)
 {
@@ -734,34 +767,38 @@ static uint32_t linear_twin(uint32_t fmt)
     }
 }
 
-static int sample_texture(uint32_t u, uint32_t v, uint32_t *argb)
+static int sample_texture_stage(const Texture *tex, uint32_t u, uint32_t v, uint32_t *argb)
 {
     const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
     const uint8_t *p;
     uint32_t fmt;
 
-    if (!s_gpu.tex.valid)
+    if (!tex->valid)
         return 0;
-    u = wrap_coord(u, s_gpu.tex.width,  s_gpu.tex.addr_u);
-    v = wrap_coord(v, s_gpu.tex.height, s_gpu.tex.addr_v);
+    u = wrap_coord(u, tex->width,  tex->addr_u);
+    v = wrap_coord(v, tex->height, tex->addr_v);
 
-    fmt = s_gpu.tex.color;
+    fmt = tex->color;
     if (d3d8_format_dxt_block_bytes(fmt))
-        return d3d8_dxt_decode_texel(mem + s_gpu.tex.offset, fmt, u, v,
-                                     s_gpu.tex.width, argb);
+        return d3d8_dxt_decode_texel(mem + tex->offset, fmt, u, v,
+                                     tex->width, argb);
     if (d3d8_format_is_swizzled(fmt)) {
         /* Morton order: a texel's index is interleaved from x and y instead of
          * v*pitch + u, so index from the base of the image. The switch below
          * casts to each format's own width, which makes that index a texel
          * index for every one of them. */
         fmt = linear_twin(fmt);
-        p = mem + s_gpu.tex.offset;
-        u = swizzle_offset(u, v, s_gpu.tex.width, s_gpu.tex.height);
+        p = mem + tex->offset;
+        u = swizzle_offset(u, v, tex->width, tex->height);
     } else {
-        p = mem + s_gpu.tex.offset + (size_t)v * s_gpu.tex.pitch;
+        p = mem + tex->offset + (size_t)v * tex->pitch;
     }
 
     switch (fmt) {
+
+    case 0x1B: /* Linear AY8: the byte is replicated into all four channels. */
+        *argb = nv2a_rc_ay8(p[u]);
+        return 1;
 
     /* 32-bit, alpha-red-green-blue in the dword. */
     case 0x12:                                      /* LIN_A8R8G8B8 */
@@ -839,6 +876,11 @@ static int sample_texture(uint32_t u, uint32_t v, uint32_t *argb)
     default:
         return 0;
     }
+}
+
+static int sample_texture(uint32_t u,uint32_t v,uint32_t *argb)
+{
+    return sample_texture_stage(&s_gpu.tex,u,v,argb);
 }
 
 /* Write a bound texture out as a BMP, through the sampler rather than around it.
@@ -1013,13 +1055,16 @@ static void put_pixel(uint8_t *mem, uint32_t bpp, int x, int y, uint32_t argb)
  * triangles does not silently render nothing. */
 static void raster_triangle(const float a[2], const float b[2],
                             const float c[2], uint32_t argb,
-                            const float uv[3][2])
+                            const float uv[4][3][2])
 {
     uint8_t *mem = (uint8_t *)xbox_GetMemoryOffset();
     uint32_t bpp = surface_bpp();
     float area;
     int minx, maxx, miny, maxy, x, y;
     int textured = uv && s_gpu.tex.valid;
+    int combine = uv && s_gpu.combiner_ready;
+    float diffuse[4],specular[4]={0};
+    nv2a_rc_unpack(argb,diffuse);
 
     if (bpp != 4 && bpp != 2)
         return;
@@ -1048,6 +1093,11 @@ static void raster_triangle(const float a[2], const float b[2],
         return;
     }
 
+    if(combine && nv2a_rc_flat_color(&s_gpu.combiner,s_gpu.sample_mask,diffuse,specular,&argb)) {
+        combine=0;
+        textured=0;
+    }
+
     for (y = miny; y < maxy; y++) {
         for (x = minx; x < maxx; x++) {
             float px = (float)x + 0.5f, py = (float)y + 0.5f;
@@ -1057,6 +1107,22 @@ static void raster_triangle(const float a[2], const float b[2],
             if (!((w0 >= 0 && w1 >= 0 && w2 >= 0)
                || (w0 <= 0 && w1 <= 0 && w2 <= 0)))
                 continue;
+            if (combine) {
+                float textures[4][4]={{0,0,0,1},{0,0,0,1},{0,0,0,1},{0,0,0,1}}, color[4];
+                int valid=1;
+                for(unsigned stage=0;stage<4;++stage) if(s_gpu.sample_mask&(1u<<stage)) {
+                    float su=(w1*uv[stage][0][0]+w2*uv[stage][1][0]+w0*uv[stage][2][0])/area;
+                    float sv=(w1*uv[stage][0][1]+w2*uv[stage][1][1]+w0*uv[stage][2][1])/area;
+                    uint32_t texel;
+                    if(!sample_texture_stage(texture_stage(stage),(uint32_t)(su>0?su:0),(uint32_t)(sv>0?sv:0),&texel)) {valid=0;break;}
+                    nv2a_rc_unpack(texel,textures[stage]);
+                }
+                if(valid) {
+                    nv2a_rc_run(&s_gpu.combiner,textures,diffuse,specular,color);
+                    put_pixel(mem,bpp,x,y,nv2a_rc_pack(color));
+                }
+                continue;
+            }
             if (textured) {
                 /* Barycentric, straight from the edge functions already
                  * computed: w1 is the area opposite a, w2 opposite b, w0
@@ -1066,8 +1132,8 @@ static void raster_triangle(const float a[2], const float b[2],
                  * no w to divide by -- which is exactly the case a full-screen
                  * pass is, and the only case that reaches here. */
                 uint32_t texel;
-                float su = (w1 * uv[0][0] + w2 * uv[1][0] + w0 * uv[2][0]) / area;
-                float sv = (w1 * uv[0][1] + w2 * uv[1][1] + w0 * uv[2][1]) / area;
+                float su = (w1 * uv[0][0][0] + w2 * uv[0][1][0] + w0 * uv[0][2][0]) / area;
+                float sv = (w1 * uv[0][0][1] + w2 * uv[0][1][1] + w0 * uv[0][2][1]) / area;
                 if (su < 0.0f) su = 0.0f;
                 if (sv < 0.0f) sv = 0.0f;
                 if (sample_texture((uint32_t)su, (uint32_t)sv, &texel)) {
@@ -1080,6 +1146,7 @@ static void raster_triangle(const float a[2], const float b[2],
     }
     s_gpu.tris_drawn++;
     s_gpu.drawn_offset = s_gpu.color_offset;
+    s_gpu.drawn_pitch = s_gpu.pitch;
 }
 
 /* Attribute 3 is diffuse colour in every NV2A layout that sets one. Absent it,
@@ -1148,27 +1215,54 @@ static const VertexAttr *texcoord_attr(void)
  * below 1.0, so a whole quad sampled a single texel and came out flat: the
  * background painted one near-black colour, which looks like a texture that
  * decoded wrong rather than one that was never indexed. */
-static int fetch_texcoord(uint32_t index, float out[2])
+static int programmable_position(void)
+{
+    return s_gpu.transform_mode_known && (s_gpu.transform_mode & 3u) == 2;
+}
+
+static int run_vertex_program(uint32_t index, Nv2aVertexOutput *output)
+{
+    float inputs[16][4];
+    for (unsigned a = 0; a < 16; ++a) {
+        inputs[a][0] = inputs[a][1] = inputs[a][2] = 0;
+        inputs[a][3] = 1;
+        if (s_gpu.attr[a].size && !fetch_attr(&s_gpu.attr[a], index, inputs[a])) return 0;
+    }
+    return nv2a_vp_run(&s_gpu.vertex_program, inputs, output);
+}
+
+static int fetch_texcoord_stage(uint32_t index,unsigned stage,float out[2])
 {
     float t[4];
-
-    if (!fetch_attr(texcoord_attr(), index, t))
-        return 0;
+    if (programmable_position()) {
+        Nv2aVertexOutput output;
+        if (!run_vertex_program(index, &output) || (output.mask[9+stage] & 12) != 12) return 0;
+        memcpy(t, output.reg[9+stage], sizeof(t));
+    } else if (!fetch_attr(stage?&s_gpu.attr[9+stage]:texcoord_attr(), index, t)) return 0;
     out[0] = t[0];
     out[1] = t[1];
-    if (tex_size_from_format(s_gpu.tex.color)) {
-        out[0] *= (float)s_gpu.tex.width;
-        out[1] *= (float)s_gpu.tex.height;
+    const Texture *tex=texture_stage(stage);
+    if (tex_size_from_format(tex->color)) {
+        out[0] *= (float)tex->width;
+        out[1] *= (float)tex->height;
     }
     return 1;
+}
+
+static int fetch_texcoord(uint32_t index,float out[2])
+{
+    return fetch_texcoord_stage(index,0,out);
 }
 
 static uint32_t vertex_color(uint32_t index)
 {
     float c[4];
-
-    if (!fetch_attr(color_attr(), index, c))
-        return 0xFFFFFFFFu;
+    if (programmable_position()) {
+        Nv2aVertexOutput output;
+        if (!run_vertex_program(index, &output) || output.mask[3] != 15) return 0xFFFFFFFFu;
+        memcpy(c, output.reg[3], sizeof(c));
+    } else if (!fetch_attr(color_attr(), index, c)) return 0xFFFFFFFFu;
+    for (unsigned j = 0; j < 4; ++j) c[j] = fminf(fmaxf(c[j], 0), 1);
     return ((uint32_t)(c[3] * 255.0f) << 24)
          | ((uint32_t)(c[0] * 255.0f) << 16)
          | ((uint32_t)(c[1] * 255.0f) <<  8)
@@ -1195,6 +1289,35 @@ static uint32_t vertex_color(uint32_t index)
  * unambiguous answer needs the vertex-program state, which is not tracked yet.
  */
 #define OBJECT_SPACE_SPAN 8.0f
+
+static int fixed_position_ready(void)
+{
+    return s_gpu.transform_mode_known && (s_gpu.transform_mode & 3u) == 0 &&
+           s_gpu.skin_mode == 0 && s_gpu.composite_written == 0xFFFFu &&
+           (s_gpu.viewport_written & 3u) == 3u &&
+           /* The software sampler is affine: don't claim perspective-correct
+            * texturing or homogeneous clipping for a general 3D projection. */
+           s_gpu.composite[12] == 0 && s_gpu.composite[13] == 0 &&
+           s_gpu.composite[14] == 0 && s_gpu.composite[15] > 0;
+}
+
+static int fetch_position(uint32_t index, float out[4])
+{
+    float input[4];
+    if (programmable_position()) {
+        Nv2aVertexOutput output;
+        if (!run_vertex_program(index, &output)) return 0;
+        memcpy(out, output.reg[0], sizeof(output.reg[0]));
+        out[0] = truncf(out[0] * 16) / 16;
+        out[1] = truncf(out[1] * 16) / 16;
+        return isfinite(out[0]) && isfinite(out[1]) && fabsf(out[0]) < 1.0e9f && fabsf(out[1]) < 1.0e9f;
+    }
+    if (!fetch_attr(&s_gpu.attr[0], index, input)) return 0;
+    if (fixed_position_ready())
+        return nv2a_fixed_position(s_gpu.composite, s_gpu.viewport_offset, input, out);
+    memcpy(out, input, sizeof(input));
+    return 1;
+}
 
 static int batch_is_screen_space(void)
 {
@@ -1255,13 +1378,6 @@ static int batch_is_normalized_viewport(void)
     return 1;
 }
 
-/* NV097 primitive types that are triangles under some winding. */
-#define NV_PRIM_TRIANGLES      4
-#define NV_PRIM_TRIANGLE_STRIP 5
-#define NV_PRIM_TRIANGLE_FAN   6
-#define NV_PRIM_QUADS          7
-#define NV_PRIM_QUAD_STRIP     8
-
 /* How many post-draw captures to keep: enough to see whether the geometry
  * is stable from frame to frame, few enough not to fill a directory. */
 #define FB_DUMP_AFTER_DRAW 8
@@ -1276,12 +1392,12 @@ static void dump_surface_bmp(void);
  */
 static void raster_indexed(uint32_t i0, uint32_t i1, uint32_t i2, uint32_t argb)
 {
-    float p[3][4], uv[3][2];
+    float p[3][4], uv[4][3][2]={0};
     int textured;
 
-    if (!fetch_attr(&s_gpu.attr[0], i0, p[0])
-     || !fetch_attr(&s_gpu.attr[0], i1, p[1])
-     || !fetch_attr(&s_gpu.attr[0], i2, p[2]))
+    if (!fetch_position(i0, p[0])
+     || !fetch_position(i1, p[1])
+     || !fetch_position(i2, p[2]))
         return;
 
     if (s_gpu.batches_normalized) {
@@ -1292,12 +1408,21 @@ static void raster_indexed(uint32_t i0, uint32_t i1, uint32_t i2, uint32_t argb)
         }
     }
 
-    textured = fetch_texcoord(i0, uv[0])
-            && fetch_texcoord(i1, uv[1])
-            && fetch_texcoord(i2, uv[2]);
+    if(s_gpu.combiner_ready) {
+        textured=1;
+        for(unsigned stage=0;stage<4;++stage) if(s_gpu.sample_mask&(1u<<stage)) {
+            if(!fetch_texcoord_stage(i0,stage,uv[stage][0]) || !fetch_texcoord_stage(i1,stage,uv[stage][1]) || !fetch_texcoord_stage(i2,stage,uv[stage][2])) {
+                static unsigned shown;
+                if(shown++<4) fprintf(stderr,"[PSH] missing texture coordinates for stage %u; triangle skipped\n",stage);
+                return;
+            }
+        }
+    } else textured = fetch_texcoord(i0, uv[0][0])
+            && fetch_texcoord(i1, uv[0][1])
+            && fetch_texcoord(i2, uv[0][2]);
 
     raster_triangle(p[0], p[1], p[2], argb,
-                    textured ? (const float (*)[2])uv : NULL);
+                    textured ? (const float (*)[3][2])uv : NULL);
 }
 
 static void raster_batch(void)
@@ -1308,8 +1433,25 @@ static void raster_batch(void)
 
     if (s_gpu.idx_count < 3)
         return;
-    normalized = batch_is_normalized_viewport();
-    if (!normalized && !batch_is_screen_space()) {
+    s_gpu.combiner_ready=nv2a_rc_valid(&s_gpu.combiner);
+    s_gpu.sample_mask=0;
+    if(s_gpu.combiner.configured && !s_gpu.combiner_ready) {
+        static unsigned shown;
+        if(shown++<4) fprintf(stderr,"[PSH] unsupported combiner control=%08X shader=%08X; batch skipped\n",s_gpu.combiner.control,s_gpu.combiner.shader);
+        return;
+    }
+    if(s_gpu.combiner_ready) for(unsigned stage=0;stage<4;++stage)
+        if(((s_gpu.combiner.shader>>(stage*5))&31)==1 && texture_stage(stage)->valid) s_gpu.sample_mask|=1u<<stage;
+    normalized = !programmable_position() && !fixed_position_ready() && batch_is_normalized_viewport();
+    if (programmable_position()) {
+        Nv2aVertexOutput output;
+        if (!run_vertex_program(s_gpu.idx[0], &output)) {
+            static unsigned shown;
+            if (shown++ < 4) fprintf(stderr, "[VSH] unsupported/incomplete program at %u; batch skipped\n", s_gpu.vertex_program.start);
+            s_gpu.batches_untransformed++;
+            return;
+        }
+    } else if (!fixed_position_ready() && !normalized && !batch_is_screen_space()) {
         s_gpu.batches_untransformed++;
         return;
     }
@@ -1321,7 +1463,8 @@ static void raster_batch(void)
     {
         const VertexAttr *tc = texcoord_attr();
 
-        if (!(tc->offset && tc->stride))
+        float uv[2];
+        if (!(programmable_position() ? fetch_texcoord(s_gpu.idx[0], uv) : (tc->offset && tc->stride)))
             s_gpu.batches_no_uv++;
         else if (!s_gpu.tex.valid)
             s_gpu.batches_no_tex++;
@@ -1331,28 +1474,12 @@ static void raster_batch(void)
         }
     }
 
-    switch (s_gpu.prim) {
-    case NV_PRIM_TRIANGLES:
-        for (i = 0; i + 2 < s_gpu.idx_count; i += 3)
-            raster_indexed(s_gpu.idx[i], s_gpu.idx[i+1], s_gpu.idx[i+2],
-                           vertex_color(s_gpu.idx[i]));
-        break;
-    case NV_PRIM_TRIANGLE_STRIP:
-        for (i = 0; i + 2 < s_gpu.idx_count; i++)
-            raster_indexed(s_gpu.idx[i], s_gpu.idx[i+1], s_gpu.idx[i+2],
-                           vertex_color(s_gpu.idx[i]));
-        break;
-    case NV_PRIM_TRIANGLE_FAN:
-    case NV_PRIM_QUADS:
-    case NV_PRIM_QUAD_STRIP:
-        /* A fan and a quad both rasterise as a triangle fan around index 0;
-         * for a quad that is exactly its two triangles. */
-        for (i = 1; i + 1 < s_gpu.idx_count; i++)
-            raster_indexed(s_gpu.idx[0], s_gpu.idx[i], s_gpu.idx[i+1],
-                           vertex_color(s_gpu.idx[0]));
-        break;
-    default:
-        break;                             /* points and lines: not yet */
+    for (i = 0; ; i++) {
+        uint32_t t[3];
+        if (!nv2a_primitive_triangle(s_gpu.prim, s_gpu.idx_count, i, t))
+            break;
+        raster_indexed(s_gpu.idx[t[0]], s_gpu.idx[t[1]], s_gpu.idx[t[2]],
+                       vertex_color(s_gpu.idx[t[0]]));
     }
 
     if (s_gpu.tris_drawn && (s_gpu.tris_drawn % 500) == 0)
@@ -1369,10 +1496,9 @@ static void raster_batch(void)
         s_drawn_dumps++;
         dump_surface_bmp();
     }
-    if (s_gpu.tris_drawn != before && s_gpu.drawn_offset && s_gpu.pitch) {
-        xbox_FramebufferWindowPresent(dma_resolve(s_gpu.drawn_offset),
-                                      s_gpu.pitch);
-    }
+    /* END completes a batch, not a frame. Publishing here exposes clears,
+     * overlays and partly assembled UI to the asynchronous window thread.
+     * Capture the finished surface at FLIP_STALL instead. */
     s_gpu.batches_normalized = 0;
 }
 
@@ -1391,6 +1517,38 @@ static void draw_primitive(void)
     if ((s_gpu.draws % 200) == 0)
         fprintf(stderr, "  [GPU] draw #%u\n", s_gpu.draws);
     s_gpu.verts += s_gpu.idx_count;
+
+    /* Opt-in, bounded per-draw evidence: summaries can hide a topology or
+     * attribute change after a title's loading animation. */
+    if (getenv("RECOMP_PB_DRAW_TRACE") && s_gpu.draws <= 96) {
+        fprintf(stderr, "  [DRAW] n=%u prim=%u count=%u inline=%d clip=%u,%u,%u,%u tex=%08X fmt=%02X valid=%d\n",
+            s_gpu.draws, s_gpu.prim, s_gpu.idx_count, s_gpu.inline_active,
+            s_gpu.clip_x, s_gpu.clip_y, s_gpu.clip_w, s_gpu.clip_h,
+            s_gpu.tex.offset, s_gpu.tex.color, s_gpu.tex.valid);
+        fprintf(stderr, "  [DRAW] transform=%u fixed=%d matrixMask=%04X viewport=%.6g,%.6g\n",
+            s_gpu.transform_mode, fixed_position_ready(), s_gpu.composite_written,
+            s_gpu.viewport_offset[0], s_gpu.viewport_offset[1]);
+        if (fixed_position_ready()) {
+            for (unsigned row = 0; row < 4; row++)
+                fprintf(stderr, "  [DRAW] matrix%u=%.6g,%.6g,%.6g,%.6g\n", row,
+                    s_gpu.composite[row*4], s_gpu.composite[row*4+1],
+                    s_gpu.composite[row*4+2], s_gpu.composite[row*4+3]);
+        }
+        for (uint32_t a = 0; a < NV_VERTEX_ATTRS; a++) {
+            const VertexAttr *at = &s_gpu.attr[a];
+            if (!at->size) continue;
+            fprintf(stderr, "  [DRAW] attr=%u off=%08X type=%u size=%u stride=%u\n",
+                a, at->offset, at->type, at->size, at->stride);
+        }
+        for (uint32_t k = 0; k < s_gpu.idx_count && k < 8; k++) {
+            float p[4] = {0}, uv[2] = {0};
+            int pos_ok = fetch_attr(&s_gpu.attr[0], s_gpu.idx[k], p);
+            int uv_ok = fetch_texcoord(s_gpu.idx[k], uv);
+            fprintf(stderr, "  [DRAW] v=%u idx=%u pos=%d:%.6g,%.6g,%.6g,%.6g uv=%d:%.6g,%.6g color=%08X\n",
+                k, s_gpu.idx[k], pos_ok, p[0], p[1], p[2], p[3],
+                uv_ok, uv[0], uv[1], vertex_color(s_gpu.idx[k]));
+        }
+    }
 
     /* How many batches carry coordinates at all, and what range they span.
      * A pipeline that decodes perfectly and draws nothing is indistinguishable
@@ -1677,7 +1835,35 @@ static int imm_vertex_method(uint32_t method, uint32_t param)
 }
 void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
 {
+    static uint32_t semaphore_handle, semaphore_offset;
     static int inited;
+    int vertex_upload_handled = subch == 0
+        && nv2a_vp_upload(&s_gpu.vertex_program, method, param);
+    if(subch==0 && nv2a_rc_upload(&s_gpu.combiner,method,param)) return;
+    if(subch==0 && method>=0x1b00 && method<=0x1bfc) {
+        update_texture_stage(method,param);
+        return;
+    }
+
+    /* Preserve the actual fixed-function position state. These methods used
+     * to be counted as unhandled, leaving normalized UI quads near (0,0). */
+    if (method >= 0x0680u && method < 0x06C0u) {
+        unsigned slot = (method - 0x0680u) / 4;
+        memcpy(&s_gpu.composite[slot], &param, sizeof(param));
+        s_gpu.composite_written |= 1u << slot;
+        return;
+    }
+    if (method >= 0x0A20u && method < 0x0A30u) {
+        unsigned slot = (method - 0x0A20u) / 4;
+        memcpy(&s_gpu.viewport_offset[slot], &param, sizeof(param));
+        s_gpu.viewport_written |= 1u << slot;
+        return;
+    }
+    if (method == 0x1E94u) {
+        s_gpu.transform_mode = param;
+        s_gpu.transform_mode_known = 1;
+    }
+    if (method == 0x0328u) s_gpu.skin_mode = param;
 
     /* Shader programs reuse the same upload slots. A frequency summary keeps
      * only the last word written to each method and can therefore splice two
@@ -1685,12 +1871,21 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
      * narrow trace available for title bring-up so upload order, load/start
      * boundaries and execution mode survive in the log. */
     if (getenv("RECOMP_VSH_TRACE")
-            && ((method >= 0x0B00u && method < 0x0B80u)
+            && ((method >= 0x0B00u && method < 0x0C00u)
+             || (method >= 0x0A20u && method < 0x0A30u)
+             || (method >= 0x0AF0u && method < 0x0B00u)
              || method == NV097_SET_BEGIN_END
              || (method >= 0x1E94u && method <= 0x1EA4u))) {
         fprintf(stderr, "  [VSH] subch %u method 0x%04X = 0x%08X\n",
                 subch, method, param);
     }
+
+    /* These methods have already updated the active vertex state. Preserve
+     * ordered tracing above, but do not also report them as missing renderer
+     * behavior. Unknown methods must still reach the unhandled accounting. */
+    if (vertex_upload_handled
+            || (subch == 0 && (method == 0x1E94u || method == 0x0328u)))
+        return;
 
     if (!inited) {
         inited = 1;
@@ -1735,6 +1930,42 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         return;
     }
     switch (method) {
+    case 0x01A4: /* SET_CONTEXT_DMA_SEMAPHORE: object handle, not an address */
+        semaphore_handle = param;
+        return;
+    case 0x1D6C: /* SET_SEMAPHORE_OFFSET */
+        semaphore_offset = param;
+        return;
+    case 0x1D70: { /* BACK_END_WRITE_SEMAPHORE_RELEASE */
+        uintptr_t memory = (uintptr_t)xbox_GetMemoryOffset();
+        const uint32_t *ramin = (const uint32_t *)(memory + 0xFD700000u);
+        uint32_t ramht = *(volatile uint32_t *)(memory + 0xFD002210u);
+        uint32_t channel = *(volatile uint32_t *)(memory + 0xFD003204u) & 31u;
+        uint32_t instance, physical;
+        if (!nv2a_dma_instance(ramin, 0x100000, ramht, semaphore_handle,
+                              channel, &instance)
+                || !nv2a_dma_release_address(ramin + instance / 4,
+                    semaphore_offset, XBOX_CONTIG_SIZE, &physical)) {
+            static unsigned errors;
+            if (errors++ < 4)
+                fprintf(stderr, "[SEMAPHORE] rejected handle=%08X offset=%08X\n",
+                        semaphore_handle, semaphore_offset);
+            note_unhandled(method, param);
+            return;
+        }
+        /* Raster operations are synchronous here. Publish after preceding
+         * work, not on a timer or from a truncated PGRAPH reference. */
+        MemoryBarrier();
+        *(volatile uint32_t *)(memory + XBOX_CONTIG_BASE + physical) = param;
+        if (getenv("RECOMP_SEMAPHORE_TRACE")) {
+            static unsigned shown;
+            if (shown++ < 16)
+                fprintf(stderr, "[SEMAPHORE] handle=%08X instance=%05X "
+                        "destination=%08X value=%08X\n", semaphore_handle,
+                        instance, XBOX_CONTIG_BASE + physical, param);
+        }
+        return;
+    }
     case NV097_NO_OPERATION:
         /* A non-zero Kelvin NOP is an Xbox software method. Hardware traps it
          * and raises PGRAPH ERROR/NOTIFICATION; the D3D ISR decodes the
@@ -1885,10 +2116,9 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
          * shows an entirely valid black next frame while the finished pixels
          * remain in drawn_offset. Hardware flips the completed front buffer,
          * so make the framebuffer window follow the same surface here. */
-        if (s_gpu.drawn_offset && s_gpu.pitch) {
-            xbox_FramebufferWindowSet(dma_resolve(s_gpu.drawn_offset),
-                                      s_gpu.pitch);
-            xbox_FramebufferWindowStart();
+        if (s_gpu.drawn_offset && s_gpu.drawn_pitch) {
+            xbox_FramebufferWindowPresent(dma_resolve(s_gpu.drawn_offset),
+                                          s_gpu.drawn_pitch);
         }
         /* And this is a completed swap, which is what a title's own swap
          * counter counts -- see xbox_Nv2aFrameCounterFlip. */

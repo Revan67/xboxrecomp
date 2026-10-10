@@ -14,10 +14,13 @@
 
 #include "xbox_memory_layout.h"
 #include "kernel.h"
+#include "nv2a_pcrtc.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <setjmp.h>
+extern uint32_t nv2a_pb_consume(uint32_t get, uint32_t put);
+extern void nv2a_pb_scan_report(void);
 #if !defined(_WIN32)
 #include <unistd.h>   /* _exit */
 #endif
@@ -681,7 +684,7 @@ static void frame_counters_tick(void)
     }
 }
 
-static void fence_mirrors_tick(void)
+static void fence_mirrors_tick(int pattern_trace_enabled)
 {
     static ULONGLONG pattern_trace_next_ms;
     for (int i = 0; i < g_fence_mirror_count; i++) {
@@ -753,7 +756,7 @@ static void fence_mirrors_tick(void)
                 g_pattern_reference_mirrors[i].extended_reference;
             if (old_reference != new_reference) {
                 *reference = new_reference;
-                if (getenv("RECOMP_PATTERN_TRACE")) {
+                if (pattern_trace_enabled) {
                     fprintf(stderr, "  [NV2A] pattern mirror: dev=%08X "
                             "refptr=%08X patt=%08X %08X->%08X\n",
                             dev, reference_ptr, pattern, old_reference,
@@ -761,7 +764,7 @@ static void fence_mirrors_tick(void)
                     fflush(stderr);
                 }
             }
-            if (getenv("RECOMP_PATTERN_TRACE")) {
+            if (pattern_trace_enabled) {
                 ULONGLONG now = GetTickCount64();
                 if (now >= pattern_trace_next_ms) {
                     pattern_trace_next_ms = now + 1000;
@@ -846,12 +849,29 @@ static void framebuffer_probe_tick(void)
 static DWORD WINAPI nv2a_ack_thread(LPVOID param)
 {
     volatile uint32_t *regs = (volatile uint32_t *)param;
+    /* Diagnostic options are startup configuration. Looking this up inside
+     * every fence poll spends a CPU core scanning the host environment even
+     * when tracing is disabled. Keep the same presence-based semantics. */
+    const int pattern_trace_enabled = getenv("RECOMP_PATTERN_TRACE") != NULL;
+    const int pcrtc_owned = xbox_Nv2aPcrtcActive();
     while (!InterlockedCompareExchange(&g_nv2a_ack_stop, 0, 0)) {
         for (size_t i = 0; i < sizeof(NV2A_ACK) / sizeof(NV2A_ACK[0]); i++) {
             volatile uint32_t *r =
                 (volatile uint32_t *)((char *)regs + NV2A_ACK[i].offset);
-            if (*r & NV2A_ACK[i].busy_mask) {
-                *r &= ~NV2A_ACK[i].busy_mask;
+            uint32_t mask = nv2a_poll_ack_mask(NV2A_ACK[i].offset,
+                                               NV2A_ACK[i].busy_mask, pcrtc_owned);
+            /* Pending interrupts belong to their source, not to a polling
+             * thread. PCRTC now acknowledges guest writes synchronously. */
+            if (!mask) continue;
+            if (*r & mask) {
+                LONG observed = (LONG)*r;
+                while ((uint32_t)observed & mask) {
+                    LONG prior = InterlockedCompareExchange((volatile LONG *)r,
+                                                             observed & (LONG)~mask,
+                                                             observed);
+                    if (prior == observed) break;
+                    observed = prior;
+                }
             }
         }
         for (size_t i = 0; i < sizeof(NV2A_IDLE) / sizeof(NV2A_IDLE[0]); i++) {
@@ -866,11 +886,17 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                 (volatile uint32_t *)((char *)regs + NV2A_USER_DMA_PUT);
             volatile uint32_t *get =
                 (volatile uint32_t *)((char *)regs + NV2A_USER_DMA_GET);
-            if (*get != *put) {
-                *get = *put;
+            uint32_t old_get = *get, submitted = *put;
+            if (old_get != submitted) {
+                uint32_t consumed = nv2a_pb_consume(old_get, submitted);
+                /* GET releases command memory to the producer. Publish only
+                 * after consumption, never before reading the submitted data. */
+                MemoryBarrier();
+                InterlockedCompareExchange((volatile LONG *)get,
+                                             (LONG)consumed, (LONG)old_get);
             }
         }
-        fence_mirrors_tick();
+        fence_mirrors_tick(pattern_trace_enabled);
         counter_mirrors_tick();
         frame_counters_tick();
         framebuffer_probe_tick();
@@ -882,11 +908,7 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
          * screen. Nothing here scans out, so this is the one place that says
          * whether the guest is producing an image at all -- and where it is.
          * Gated, because it is a bring-up question, not a runtime one. */
-        /* Not gated on the trace flag: nv2a_pb_scan is what drives the
-         * executor, and it already returns unless RECOMP_PB_SCAN or
-         * RECOMP_PB_EXEC asked for it. Gating the call as well meant
-         * RECOMP_PB_EXEC on its own did nothing at all, and the executor
-         * only ran when someone happened to also be tracing. */
+        /* Reporting is separate from command consumption above. */
         {
             /* Is the title submitting GPU work at all? PUT is where the
              * title's pushbuffer writer has got to; if it never moves, nothing
@@ -896,29 +918,13 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
             DWORD now_ms = GetTickCount();
             uint32_t put = *(volatile uint32_t *)((char *)regs + NV2A_USER_DMA_PUT);
             if (put != last_put || (now_ms - last_put_ms) > 2000) {
-                /* Survey the segment the title just submitted, once. */
+                /* Periodic execution/inventory report. */
                 {
-                    extern void nv2a_pb_scan(uint32_t, uint32_t);
-                    extern void nv2a_pb_scan_report(void);
                     static DWORD last_report;
 
-                    /* DMA_PUT holds a PHYSICAL address -- Xbox D3D writes
-                     * `VA & 0x0FFFFFFF` and reads the GPU's position back as
-                     * `GET | 0x80000000`. nv2a_pb_scan reads guest VAs, so
-                     * handing it the raw register value pointed it at low
-                     * memory: for the Xbox Dashboard, whose pushbuffer is at
-                     * 0x80001000, PUT reads 0x1000 and the survey walked the
-                     * fake TIB. It reported a plausible-looking inventory of
-                     * nothing, which is worse than reporting none -- the
-                     * conclusion drawn was "the title submits no methods"
-                     * while it was submitting them the whole time.
-                     *
-                     * The contiguous window IS the physical-address view, so
-                     * OR-ing its base is the documented round trip, not a
-                     * guess. */
-                    if (last_put && put > last_put)
-                        nv2a_pb_scan(XBOX_CONTIG_BASE | (last_put & 0x0FFFFFFFu),
-                                     XBOX_CONTIG_BASE | (put      & 0x0FFFFFFFu));
+                    /* Commands were consumed from actual GET above. Never
+                     * rescan by last PUT: that loses the first submission,
+                     * partial packets, and backwards jumps on buffer wrap. */
                     /* Periodic, because what the title submits at init is not
                      * what it submits once it is drawing a menu, and the
                      * question the survey answers is about the latter. */
@@ -2106,14 +2112,15 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
      * initialisation, and reads returning zero are the benign answer for the
      * status and capability registers touched here.
      *
-     * ponytail: plain memory, no register semantics. A spin loop waiting for
-     * a bit to *set* would hang rather than fault -- if that shows up, the fix
-     * is to bridge the D3D8 entry point that owns the loop, not to start
-     * emulating NV2A. Nothing has needed that yet.
+     * On Windows x64, PCRTC writes are trapped through a read-only guest view
+     * and a writable device alias. This preserves pending frame interrupts
+     * until guest W1C acknowledgement. Other pages retain the existing
+     * memory-backed behavior; unsupported hosts retain the legacy mapping.
      */
     {
         uintptr_t nv2a_native = XBOX_NV2A_BASE + g_memory_offset;
-        g_nv2a_memory = VirtualAlloc(
+        g_nv2a_memory = xbox_Nv2aCreateAperture(nv2a_native, XBOX_NV2A_SIZE);
+        if (!g_nv2a_memory) g_nv2a_memory = VirtualAlloc(
             (LPVOID)nv2a_native,
             XBOX_NV2A_SIZE,
             MEM_RESERVE | MEM_COMMIT,
@@ -2126,8 +2133,10 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
                     || getenv("RECOMP_PB_EXEC") != NULL;
         if (g_nv2a_memory) {
             fprintf(stderr, "  NV2A register aperture: %u MB at Xbox VA "
-                    "0x%08X (zeroed, no register semantics)\n",
+                    "0x%08X (memory-backed)\n",
                     XBOX_NV2A_SIZE / (1024 * 1024), XBOX_NV2A_BASE);
+            fprintf(stderr, "  NV2A PCRTC write-to-clear: %s\n",
+                    xbox_Nv2aPcrtcActive() ? "synchronous" : "legacy polling fallback");
         } else {
             fprintf(stderr, "  WARNING: NV2A aperture at 0x%08X failed "
                     "(error %lu); D3D register access will fault\n",
@@ -2496,7 +2505,8 @@ void xbox_MemoryLayoutShutdown(void)
         g_nv2a_ack_thread = NULL;
     }
     if (g_nv2a_memory) {
-        VirtualFree(g_nv2a_memory, 0, MEM_RELEASE);
+        if (xbox_Nv2aPcrtcActive()) xbox_Nv2aDestroyAperture();
+        else VirtualFree(g_nv2a_memory, 0, MEM_RELEASE);
         g_nv2a_memory = NULL;
     }
     /* Unmap mirror views first */
@@ -2790,6 +2800,12 @@ uint32_t xbox_ContiguousAlloc(uint32_t size, uint32_t alignment)
  * Lets a caller holding a physical address decide whether it names contiguous
  * memory this runtime allocated. The pushbuffer executor needs exactly that:
  * a surface offset is physical, and only the window makes it addressable. */
+void *xbox_GetContiguousMemoryBase(size_t *size)
+{
+    if (size) *size = g_contig_memory ? XBOX_CONTIG_SIZE : 0;
+    return g_contig_memory;
+}
+
 uint32_t xbox_ContiguousAllocatedBytes(void)
 {
     return g_contig_next - XBOX_CONTIG_BASE;

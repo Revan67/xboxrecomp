@@ -1072,6 +1072,12 @@ void xbox_log(int level, const char* subsystem, const char* fmt, ...);
  * the title's connected NV2A interrupt service routine. */
 void xbox_Nv2aQueueSoftwareMethod(uint32_t subchannel, uint32_t parameter);
 
+/* Register before guest execution/timer startup. The source and opaque state
+ * must remain alive for the guest process lifetime. Poll must release device
+ * locks before returning; a true level invokes the connected ISR on the
+ * kernel timer thread, without acknowledging the source on the guest's behalf. */
+void xbox_RegisterInterruptSource(uint32_t vector, int (*poll)(void *), void *opaque);
+
 #ifdef _DEBUG
 #define XBOX_TRACE(subsystem, fmt, ...) xbox_log(XBOX_LOG_TRACE, subsystem, fmt, ##__VA_ARGS__)
 #else

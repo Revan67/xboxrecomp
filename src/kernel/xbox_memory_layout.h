@@ -210,6 +210,8 @@ BOOL xbox_IsXboxAddress(uintptr_t address);
  * Returns NULL if memory layout is not initialized.
  */
 void *xbox_GetMemoryBase(void);
+/* Explicit separate backing for physical offsets in the contiguous window. */
+void *xbox_GetContiguousMemoryBase(size_t *size);
 
 /**
  * Get the offset from Xbox VA to actual mapped address.

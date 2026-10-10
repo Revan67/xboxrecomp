@@ -27,6 +27,8 @@
 
 #include "kernel.h"
 #include "xbox_memory_layout.h"
+#include "nv2a_pcrtc.h"
+#include "nv2a_frame_clock.h"
 #include "recomp_icall_feedback.h"
 #include <stdio.h>
 /* stdlib.h is load-bearing, not tidiness. Without it C89 implicit declaration
@@ -1913,13 +1915,16 @@ static int kernel_run_dpc(uint32_t dpc_va, uint32_t arg1, uint32_t arg2)
  * ran -- the same failure as an unqueued DPC, and just as quiet: the driver
  * asks for exclusive access, is told it did not get it, and skips the work.
  *
- * ponytail: no lock is taken. Nothing else here runs at ISR IRQL, and the one
- * caller that matters is a device model on its own thread; if two of those
- * ever contend, this wants the interrupt object's own lock rather than a
- * global one.
+ * Shares a per-vector host lock with delivered ISRs. This serializes device
+ * state access, but does not emulate CPU IRQL or priority/preemption semantics.
  */
+static CRITICAL_SECTION g_interrupt_locks[32];
+static int g_interrupt_locks_initialized;
+
 static void bridge_KeSynchronizeExecution(void)
 {
+    uint32_t interrupt_va = STACK_ARG(0);
+    uint32_t vector = interrupt_va ? BRIDGE_MEM32(interrupt_va + 8) : 32;
     uint32_t routine = STACK_ARG(1);
     uint32_t context = STACK_ARG(2);
     recomp_func_t fn;
@@ -1936,9 +1941,11 @@ static void bridge_KeSynchronizeExecution(void)
 
     /* BOOLEAN SynchronizeRoutine(PVOID Context), __stdcall. Its `ret 4` takes
      * the dummy return address and the argument, so g_esp needs no fixup. */
+    if (vector < 32) EnterCriticalSection(&g_interrupt_locks[vector]);
     g_esp -= 4; BRIDGE_MEM32(g_esp) = context;
     g_esp -= 4; BRIDGE_MEM32(g_esp) = 0;
     fn();
+    if (vector < 32) LeaveCriticalSection(&g_interrupt_locks[vector]);
     /* g_eax is whatever the routine returned, which is this call's result. */
 }
 
@@ -2044,6 +2051,20 @@ static void bridge_KeInsertQueueDpc(void)
  */
 uint32_t xbox_GetConnectedInterrupt(uint32_t vector);   /* defined below */
 
+typedef struct {
+    int (*poll)(void *);
+    void *opaque;
+} KernelInterruptSource;
+static KernelInterruptSource g_interrupt_sources[32];
+
+void xbox_RegisterInterruptSource(uint32_t vector, int (*poll)(void *), void *opaque)
+{
+    /* Host setup only, before the guest can start the timer thread. */
+    if (vector >= 32) return;
+    g_interrupt_sources[vector].opaque = opaque;
+    g_interrupt_sources[vector].poll = poll;
+}
+
 static int kernel_raise_interrupt(uint32_t vector)
 {
     uint32_t kint = xbox_GetConnectedInterrupt(vector);
@@ -2061,11 +2082,30 @@ static int kernel_raise_interrupt(uint32_t vector)
     if (!fn)
         return -1;
 
+    EnterCriticalSection(&g_interrupt_locks[vector]);
     g_esp -= 4; BRIDGE_MEM32(g_esp) = context;
     g_esp -= 4; BRIDGE_MEM32(g_esp) = kint;
     g_esp -= 4; BRIDGE_MEM32(g_esp) = 0;
     fn();
+    LeaveCriticalSection(&g_interrupt_locks[vector]);
     return (int)(g_eax & 1u);
+}
+
+static void kernel_device_interrupt_tick(void)
+{
+    static unsigned diagnostics[32];
+    for (uint32_t vector = 0; vector < 32; ++vector) {
+        KernelInterruptSource *source = &g_interrupt_sources[vector];
+        if (!source->poll || !xbox_GetConnectedInterrupt(vector)) continue;
+        if (!source->poll(source->opaque)) continue;
+        /* The poll has released device locks. This thread owns a guest stack
+         * and TIB; deferred work runs only after the ISR has returned. Pending
+         * levels are retried on the next tick, never in a tight dispatch loop. */
+        int claimed = kernel_raise_interrupt(vector);
+        if (diagnostics[vector]++ < 6)
+            fprintf(stderr, "  [DEVICE-IRQ] vector %u -> ISR %s\n", vector,
+                    claimed < 0 ? "not callable" : claimed ? "claimed it" : "declined it");
+    }
 }
 
 /* The GPU's vertical blank, delivered rather than merely enabled.
@@ -2190,24 +2230,32 @@ static void kernel_pgraph_software_method_tick(void)
 static void kernel_vblank_tick(void)
 {
     static int enabled = -1;
-    static long long next_ms;
-    long long now;
+    static Nv2aFrameClock clock;
+    static LARGE_INTEGER frequency;
+    LARGE_INTEGER now;
 
     if (enabled < 0)
         enabled = getenv("RECOMP_VBLANK") != NULL;
     if (!enabled)
         return;
 
-    now = (long long)GetTickCount64();
-    if (now < next_ms)
-        return;
-    next_ms = now + 16;                       /* ~60 Hz */
+    if (!frequency.QuadPart) QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&now);
+    if (!nv2a_frame_clock_poll(&clock, (uint64_t)now.QuadPart,
+                               (uint64_t)frequency.QuadPart)) return;
 
     if (!xbox_GetConnectedInterrupt(NV2A_VECTOR))
         return;
 
-    BRIDGE_MEM32(XBOX_NV2A_REG_BASE + NV2A_PCRTC_INTR_0) |= NV2A_PCRTC_INTR_VBLANK;
-    BRIDGE_MEM32(XBOX_NV2A_REG_BASE + NV2A_PMC_INTR_0)   |= NV2A_PMC_INTR_PCRTC;
+    if (xbox_Nv2aPcrtcActive()) {
+        /* Device assertion bypasses the guest's W1C write view. The source
+         * remains pending until the guest acknowledges it, even if the
+         * acknowledgement thread runs before the ISR. */
+        if (!xbox_Nv2aRaiseVblank()) return;
+    } else {
+        BRIDGE_MEM32(XBOX_NV2A_REG_BASE + NV2A_PCRTC_INTR_0) |= NV2A_PCRTC_INTR_VBLANK;
+        BRIDGE_MEM32(XBOX_NV2A_REG_BASE + NV2A_PMC_INTR_0)   |= NV2A_PMC_INTR_PCRTC;
+    }
 
     {
         static unsigned n;
@@ -2463,10 +2511,10 @@ static void bridge_KeInitializeTimerEx(void)
  * absolute due time is treated as immediate, which is wrong in principle and
  * has not come up in practice.
  *
- * ponytail: one thread, a fixed table, and a 10 ms tick, so a due time is late
- * by up to a tick and a periodic timer drifts. Nothing here is scheduling
- * audio off a timer. A title that needs better wants the host's timer queue,
- * not a smaller sleep.
+ * One thread and a fixed table. Ordinary polling sleeps 10 ms; when frame
+ * interrupts are enabled a short waitable-timer wake also services the QPC
+ * frame grid. Generic periodic timers below still reschedule from now, so
+ * they may drift; this is not a complete guest timer or audio clock model.
  */
 #define XBOX_MAX_TIMERS 32
 typedef struct {
@@ -2482,6 +2530,7 @@ static int g_timer_started;
 static DWORD WINAPI kernel_timer_thread(LPVOID unused)
 {
     int slot = xbox_worker_stack_alloc();
+    HANDLE frame_wake = NULL;
 
     (void)unused;
     if (slot < 0) {
@@ -2506,13 +2555,36 @@ static DWORD WINAPI kernel_timer_thread(LPVOID unused)
         g_fs_base = tib;
     }
 
+    /* The old Sleep(10) + now+16 gate quantized frame delivery to scheduler
+     * wakeups and accumulated lateness (~40 Hz on the measured host).
+     * A short blocking high-resolution wake services the absolute QPC frame
+     * grid without spinning or changing guest script clocks. Keep timer/DPC
+     * work on this existing guest-stack thread. */
+    if (getenv("RECOMP_VBLANK")) {
+        frame_wake = CreateWaitableTimerExW(NULL, NULL, 0x00000002u, /* HIGH_RESOLUTION */
+                                           TIMER_ALL_ACCESS);
+        if (!frame_wake) {
+            frame_wake = CreateWaitableTimerW(NULL, FALSE, NULL);
+            fprintf(stderr, "  [NV2A] high-resolution frame wake unavailable; "
+                            "using ordinary scheduler timer\n");
+        }
+    }
+
     for (;;) {
         long long now;
         int i;
 
-        Sleep(10);
+        if (frame_wake) {
+            LARGE_INTEGER delay;
+            delay.QuadPart = -20000; /* 2 ms relative, 100 ns units */
+            if (SetWaitableTimer(frame_wake, &delay, 0, NULL, NULL, FALSE)) {
+                if (WaitForSingleObject(frame_wake, INFINITE) != WAIT_OBJECT_0)
+                    Sleep(2);
+            } else Sleep(2);
+        } else Sleep(10);
         kernel_pgraph_software_method_tick();
         kernel_vblank_tick();  /* the GPU's frame clock */
+        kernel_device_interrupt_tick();
         kernel_drain_dpcs();   /* deferred work, before due timers */
         now = (long long)GetTickCount64();
 
@@ -2743,6 +2815,8 @@ static void bridge_write_iostatus(uint32_t ios_va, NTSTATUS status, uint32_t inf
 #define BRIDGE_HANDLE_MASK 0x00FFFFFFu
 #define BRIDGE_HANDLE_MAX  16384
 static HANDLE s_handle_table[BRIDGE_HANDLE_MAX];
+/* Host files are synchronous; retain the guest open mode independently. */
+static unsigned char s_handle_async_file[BRIDGE_HANDLE_MAX];
 static CRITICAL_SECTION s_handle_table_lock;
 static int s_handle_table_lock_initialized;
 static uint32_t s_handle_next_slot = 1;
@@ -2869,6 +2943,31 @@ static HANDLE bridge_take_handle(uint32_t token)
     return NULL;   /* untagged -> not a table handle, do not close */
 }
 
+static int bridge_is_async_file(uint32_t token)
+{
+    int async_file = 0;
+    if ((token & 0xFF000000u) == BRIDGE_HANDLE_TAG) {
+        uint32_t i = token & BRIDGE_HANDLE_MASK;
+        EnterCriticalSection(&s_handle_table_lock);
+        if (i > 0 && i < s_handle_next_slot && s_handle_table[i])
+            async_file = s_handle_async_file[i];
+        LeaveCriticalSection(&s_handle_table_lock);
+    }
+    return async_file;
+}
+
+static void bridge_write_file_handle(uint32_t va, HANDLE h, int async_file)
+{
+    uint32_t token = bridge_handle_token(h);
+    if (token) {
+        EnterCriticalSection(&s_handle_table_lock);
+        s_handle_async_file[token & BRIDGE_HANDLE_MASK] = !!async_file;
+        LeaveCriticalSection(&s_handle_table_lock);
+    }
+    /* Publish only after the mode is visible to the reader. */
+    if (va) BRIDGE_MEM32(va) = token;
+}
+
 /* Build a native OBJECT_ATTRIBUTES wrapping the translated Xbox path. */
 static void bridge_build_oa(uint32_t obj_attrs_va,
                             XBOX_OBJECT_ATTRIBUTES* oa, XBOX_ANSI_STRING* name)
@@ -2946,7 +3045,9 @@ static NTSTATUS bridge_create_file_impl(
                            file_attrs, share, disposition, options);
 
     if (NT_SUCCESS(st)) {
-        bridge_write_handle(handle_va, h);
+        bridge_write_file_handle(handle_va, h,
+            !(options & (XBOX_FILE_SYNCHRONOUS_IO_ALERT |
+                         XBOX_FILE_SYNCHRONOUS_IO_NONALERT)));
         bridge_write_iostatus(iostatus_va, ios.Status, (uint32_t)ios.Information);
     } else {
         bridge_write_iostatus(iostatus_va, st, 0);
@@ -3330,6 +3431,11 @@ static void bridge_NtReadFile(void)
     uint32_t buffer_va = STACK_ARG(5);
     uint32_t length    = STACK_ARG(6);
     uint32_t offset_va = STACK_ARG(7);
+    uint32_t event_token = STACK_ARG(1);
+    uint32_t apc_routine = STACK_ARG(2);
+    uint32_t apc_context = STACK_ARG(3);
+    int event_async = event_token && !apc_routine &&
+                      bridge_is_async_file(STACK_ARG(0));
     XBOX_IO_STATUS_BLOCK ios;
     LARGE_INTEGER  off = {0};
     PLARGE_INTEGER poff = NULL;
@@ -3382,8 +3488,17 @@ static void bridge_NtReadFile(void)
         fflush(stderr);
     }
     bridge_write_iostatus(iostatus, ios.Status, (uint32_t)ios.Information);
-    bridge_complete_file_io(STACK_ARG(1), STACK_ARG(2), STACK_ARG(3),
-                            iostatus);
+    /* Model event-based async submission even though the host read is already
+     * complete. The IOSB retains the FINAL result, not STATUS_PENDING, and the
+     * bytes and IOSB must be published before waking the waiting guest worker.
+     * Third Age's original DVD reads return PENDING in xemu. Returning success
+     * here also selects its inline completion path, racing/doubling the worker
+     * callback and making the NEXT stream buffer ready before its read starts.
+     * Keep synchronous, error, eventless and existing inline-APC paths unchanged.
+     * This is not a general asynchronous host-I/O/APC scheduler. */
+    if (event_async && g_eax == (uint32_t)STATUS_SUCCESS)
+        g_eax = (uint32_t)STATUS_PENDING;
+    bridge_complete_file_io(event_token, apc_routine, apc_context, iostatus);
 }
 
 /* ── NtWriteFile (ordinal 236, 8 args = 32 bytes) ─────── */
@@ -5009,7 +5124,7 @@ static void bridge_NtDuplicateObject(void)
         g_eax = 0xC0000001u;   /* STATUS_UNSUCCESSFUL */
         return;
     }
-    bridge_write_handle(target_va, dup);
+    bridge_write_file_handle(target_va, dup, bridge_is_async_file(STACK_ARG(0)));
     g_eax = 0;
 }
 
@@ -9377,6 +9492,10 @@ void xbox_kernel_bridge_init(void)
     int unbridged = 0;
     DWORD old_protect;
 
+    if (!g_interrupt_locks_initialized) {
+        for (i = 0; i < 32; ++i) InitializeCriticalSection(&g_interrupt_locks[i]);
+        g_interrupt_locks_initialized = 1;
+    }
     if (!s_handle_table_lock_initialized) {
         InitializeCriticalSection(&s_handle_table_lock);
         s_handle_table_lock_initialized = 1;

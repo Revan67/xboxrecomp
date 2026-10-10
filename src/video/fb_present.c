@@ -27,9 +27,12 @@ extern ptrdiff_t xbox_GetMemoryOffset(void);
 
 static volatile LONG s_fb_running;
 static volatile LONG s_fb_closed_by_user;
-static volatile LONG s_fb_latched;
+/* Metadata, completed pixels and GDI reads share one ownership boundary.
+ * Static storage avoids producer/use-after-free races when the user closes. */
+static SRWLOCK s_frame_lock = SRWLOCK_INIT;
+static int s_fb_latched;
 static uint32_t      s_fb_va, s_fb_pitch, s_fb_width = 640, s_fb_height = 480;
-static uint32_t     *s_rgb;           /* converted 32-bit copy for GDI */
+static uint32_t      s_rgb[640 * 480]; /* last completed frame, never live RAM */
 
 void xbox_FramebufferWindowSet(uint32_t fb_va, uint32_t pitch)
 {
@@ -39,9 +42,11 @@ void xbox_FramebufferWindowSet(uint32_t fb_va, uint32_t pitch)
      * it at memory known to have content settles that. */
     const char *pin = getenv("RECOMP_FB_VA");
 
+    AcquireSRWLockExclusive(&s_frame_lock);
     s_fb_va = pin ? (uint32_t)strtoul(pin, NULL, 0) : fb_va;
     if (pitch)
         s_fb_pitch = pitch;
+    ReleaseSRWLockExclusive(&s_frame_lock);
 }
 
 static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
@@ -94,10 +99,19 @@ void xbox_FramebufferWindowPresent(uint32_t fb_va, uint32_t pitch)
 {
     const uint8_t *src;
 
-    xbox_FramebufferWindowSet(fb_va, pitch);
     xbox_FramebufferWindowStart();
-    if (!s_rgb || !s_fb_va || !s_fb_pitch)
+    if (InterlockedCompareExchange(&s_fb_closed_by_user, 0, 0))
         return;
+    AcquireSRWLockExclusive(&s_frame_lock);
+    /* Do not split Set and capture: another caller could replace the address
+     * between them. Keep debug pinning consistent with WindowSet. */
+    const char *pin = getenv("RECOMP_FB_VA");
+    s_fb_va = pin ? (uint32_t)strtoul(pin, NULL, 0) : fb_va;
+    if (pitch) s_fb_pitch = pitch;
+    if (!s_fb_va || !s_fb_pitch) {
+        ReleaseSRWLockExclusive(&s_frame_lock);
+        return;
+    }
 
     /* Capture synchronously while the completed pixels still exist. Titles
      * can clear or reuse a backbuffer before the 60 Hz window thread wakes;
@@ -105,7 +119,7 @@ void xbox_FramebufferWindowPresent(uint32_t fb_va, uint32_t pitch)
      * than the frame which was actually submitted. */
     src = (const uint8_t *)((uintptr_t)s_fb_va + xbox_GetMemoryOffset());
     fb_convert(src, s_fb_pitch / s_fb_width);
-    InterlockedExchange(&s_fb_latched, 1);
+    s_fb_latched = 1;
     if (getenv("RECOMP_FB_TRACE")) {
         static unsigned reports;
         uint32_t nonzero = 0, brightest = 0, i;
@@ -122,6 +136,7 @@ void xbox_FramebufferWindowPresent(uint32_t fb_va, uint32_t pitch)
             reports++;
         }
     }
+    ReleaseSRWLockExclusive(&s_frame_lock);
 }
 
 /* Write what the window is currently showing to a 24-bit BMP.
@@ -135,12 +150,25 @@ int xbox_FramebufferDumpBmp(const char *path)
     uint32_t row = ((s_fb_width * 3u) + 3u) & ~3u;
     uint32_t img = row * s_fb_height, total = 54u + img, y, x;
     uint8_t hdr[54], *line;
+    uint32_t *snapshot, captured_va;
 
-    if (!s_rgb || !s_fb_va)
+    snapshot = (uint32_t *)malloc((size_t)s_fb_width * s_fb_height * 4);
+    if (!snapshot)
         return -1;
+    AcquireSRWLockShared(&s_frame_lock);
+    if (!s_fb_latched) {
+        ReleaseSRWLockShared(&s_frame_lock);
+        free(snapshot);
+        return -1;
+    }
+    memcpy(snapshot, s_rgb, (size_t)s_fb_width * s_fb_height * 4);
+    captured_va = s_fb_va;
+    ReleaseSRWLockShared(&s_frame_lock);
     f = fopen(path, "wb");
-    if (!f)
+    if (!f) {
+        free(snapshot);
         return -1;
+    }
     memset(hdr, 0, sizeof(hdr));
     hdr[0] = 'B'; hdr[1] = 'M';
     memcpy(hdr + 2, &total, 4);
@@ -152,8 +180,9 @@ int xbox_FramebufferDumpBmp(const char *path)
     fwrite(hdr, 1, sizeof(hdr), f);
 
     line = (uint8_t *)calloc(1, row);
+    if (!line) { free(snapshot); fclose(f); return -1; }
     for (y = 0; y < s_fb_height; y++) {
-        const uint32_t *src = s_rgb + (size_t)(s_fb_height - 1 - y) * s_fb_width;
+        const uint32_t *src = snapshot + (size_t)(s_fb_height - 1 - y) * s_fb_width;
         for (x = 0; x < s_fb_width; x++) {
             line[x * 3 + 0] = (uint8_t)(src[x] & 0xFF);
             line[x * 3 + 1] = (uint8_t)((src[x] >> 8) & 0xFF);
@@ -162,9 +191,10 @@ int xbox_FramebufferDumpBmp(const char *path)
         fwrite(line, 1, row, f);
     }
     free(line);
+    free(snapshot);
     fclose(f);
     fprintf(stderr, "  [FBWIN] wrote %s (%ux%u from 0x%08X)\n",
-            path, s_fb_width, s_fb_height, s_fb_va);
+            path, s_fb_width, s_fb_height, captured_va);
     return 0;
 }
 
@@ -207,8 +237,6 @@ static DWORD WINAPI fb_thread(LPVOID unused)
     bi.bmiHeader.biBitCount    = 32;
     bi.bmiHeader.biCompression = BI_RGB;
 
-    s_rgb = (uint32_t *)calloc((size_t)s_fb_width * s_fb_height, 4);
-
     fprintf(stderr, "  [FBWIN] framebuffer window open (%ux%u)\n",
             s_fb_width, s_fb_height);
 
@@ -218,13 +246,8 @@ static DWORD WINAPI fb_thread(LPVOID unused)
             TranslateMessage(&msg);
             DispatchMessageA(&msg);
         }
-        if (s_fb_va && s_fb_pitch && s_rgb) {
-            if (!InterlockedCompareExchange(&s_fb_latched, 0, 0)) {
-                const uint8_t *src =
-                    (const uint8_t *)((uintptr_t)s_fb_va +
-                                      xbox_GetMemoryOffset());
-                fb_convert(src, s_fb_pitch / s_fb_width);
-            }
+        AcquireSRWLockShared(&s_frame_lock);
+        if (s_fb_latched) {
             /* A latched frame has already been converted synchronously, but
              * it still needs to be copied into the window.  Skipping this
              * blit froze the visible client area on its earlier black frame. */
@@ -232,6 +255,7 @@ static DWORD WINAPI fb_thread(LPVOID unused)
                           0, 0, (int)s_fb_width, (int)s_fb_height,
                           s_rgb, &bi, DIB_RGB_COLORS, SRCCOPY);
         }
+        ReleaseSRWLockShared(&s_frame_lock);
         {
             /* One dump, a few seconds in, so the title has had time to render
              * something rather than catching the first blank frame. */
@@ -245,8 +269,6 @@ static DWORD WINAPI fb_thread(LPVOID unused)
 
     ReleaseDC(hwnd, hdc);
     DestroyWindow(hwnd);
-    free(s_rgb);
-    s_rgb = NULL;
     return 0;
 }
 

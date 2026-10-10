@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.20)
+project(nv2a_push_stream_test C)
+set(CMAKE_C_STANDARD 11)
+add_executable(nv2a_push_stream_test test_main.c)
+target_include_directories(nv2a_push_stream_test PRIVATE ../../src/kernel)
+enable_testing()
+add_test(NAME nv2a_push_stream_test COMMAND nv2a_push_stream_test)

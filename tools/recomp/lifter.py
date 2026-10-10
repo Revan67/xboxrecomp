@@ -1255,6 +1255,7 @@ class Lifter:
         self.SETJMP_FN = setjmp_fn
         self.LONGJMP_FN = longjmp_fn
         self.jump_table_targets = {}
+        self.local_instruction_starts = set()
         # Addresses loaded as immediates into a register inside the current
         # function, used to resolve `jmp <reg>`. See _lift_jmp.
         self.imm_code_refs = set()
@@ -1944,8 +1945,24 @@ class Lifter:
     def _lift_imul(self, insn, ops):
         nops = len(ops)
         if nops == 1:
-            # One operand: edx:eax = eax * ops[0]
             src = _fmt_operand_read(ops[0])
+            width = _operand_width(ops[0])
+            # The implicit accumulator/result pair depends on operand width.
+            # In particular IMUL r/m8 writes AX and must NOT clobber EDX.
+            # Integer formatting can keep its division quotient in EDX while
+            # using an 8-bit multiply to obtain the next decimal digit.
+            # Snapshot the full product before writing an aliased AL/AH/DX.
+            if width == 1:
+                return [
+                    f"{{ int16_t _r = (int16_t)(int8_t)LO8(eax) * (int16_t)(int8_t){src};",
+                    "  SET_LO16(eax, (uint16_t)_r); }"
+                ]
+            if width == 2:
+                return [
+                    f"{{ int32_t _r = (int32_t)(int16_t)LO16(eax) * (int32_t)(int16_t){src};",
+                    "  SET_LO16(eax, (uint32_t)_r); SET_LO16(edx, (uint32_t)_r >> 16); }"
+                ]
+            # Dword form writes the full EDX:EAX pair.
             return [
                 f"{{ int64_t _r = (int64_t)(int32_t)eax * (int64_t)(int32_t){src};",
                 f"  eax = (uint32_t)_r; edx = (uint32_t)(_r >> 32); }}"
@@ -2369,8 +2386,15 @@ class Lifter:
             if not (self.func_start <= target < self.func_end):
                 break
             inside.append(target)
-        # Two arms is the smallest thing worth calling a switch; one is more
-        # likely a coincidence than a jump table.
+        # A compressed switch can map every accepted case to a single pointer.
+        # Accept that pointer only at an already decoded local instruction;
+        # this must not expand CFG ownership or treat adjacent data as code.
+        # _lift_jmp still compares the actual runtime target and retains the
+        # indirect fallback, so unrelated index values are not forced here.
+        if (len(inside) == 1 and op.mem_index and not op.mem_base
+                and op.mem_scale == 4
+                and inside[0] in self.local_instruction_starts):
+            return inside
         if len(inside) >= 2:
             return inside
         return []
@@ -3542,6 +3566,22 @@ def lift_basic_block(lifter, bb, flag_state=None):
             continue
 
         # Check if this instruction uses flags (jcc, setcc, cmovcc)
+        if (curr.mnemonic == "lahf" and last_flag_setter in
+                ("comiss", "comisd", "ucomiss", "ucomisd")):
+            # SSE comparisons clear SF/AF and set ZF/PF/CF. LAHF must copy
+            # those flags into AH, preserving AL and the upper half of EAX.
+            # MSVC uses `ucomiss; lahf; test ah,0x44; jp` for float branches.
+            # A no-op here makes the branch depend on stale pointer bits in
+            # AH instead of the comparison. Use the comparison snapshots,
+            # since intervening flag-preserving instructions may change XMM.
+            # The final arm is unordered (NaN): all of ZF/PF/CF are set.
+            stmts.append(
+                "eax = (eax & 0xFFFF00FFu) | ((uint32_t)"
+                "((_fca < _fcb) ? 0x03u : (_fca == _fcb) ? 0x42u : "
+                "(_fca > _fcb) ? 0x02u : 0x47u) << 8); /* lahf: SSE flags */")
+            i += 1
+            continue
+
         if curr.is_cond_jump and last_flag_setter:
             result = _make_condition(
                 curr.mnemonic, last_flag_setter, last_flag_ops)
