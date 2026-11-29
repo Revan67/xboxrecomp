@@ -136,6 +136,7 @@ typedef struct DSPState {
     int save_cycles;
     uint32_t interrupts;
     bool is_gp;
+    bool bootstrap_loaded;
 } DSPState;
 
 /* ============================================================
@@ -425,6 +426,7 @@ typedef struct MCPXAPUVPState {
     } hrtf;
 
     uint32_t inbuf_sge_handle;
+    uint32_t inbuf_guest_page[0x800];
     uint32_t outbuf_sge_handle;
 } MCPXAPUVPState;
 
@@ -470,15 +472,20 @@ struct MCPXAPUState {
     /* Explicit voice-table DMA backing; never inferred from masked low RAM. */
     uint8_t *voice_memory;
     size_t voice_memory_size;
+    /* Separately audited DSP descriptor/payload bank, without RAM fallback. */
+    uint8_t *dsp_memory;
+    size_t dsp_memory_size;
     MemoryRegion mmio;
 
     MCPXAPUVPState vp;
     MCPXAPUGPState gp;
     MCPXAPUEPState ep;
+    uint64_t dsp_unsupported_mmio;
 
     uint32_t regs[0x20000];
 
     int ep_frame_div;
+    unsigned gp_bootstrap_loads;
     int sleep_acc_us;
     int frame_count;
     int64_t frame_count_time_ms;
@@ -520,9 +527,14 @@ void mcpx_apu_vp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_P
 void mcpx_apu_vp_reset(MCPXAPUState *d);
 
 /* DSP functions (stubbed) */
+bool mcpx_apu_dsp_mmio(MCPXAPUState *d, bool gp, uint32_t offset,
+                      unsigned size, bool write, uint32_t *value);
+bool mcpx_apu_dsp_bootstrap(MCPXAPUState *d, bool gp);
 void mcpx_apu_dsp_init(MCPXAPUState *d);
 void mcpx_apu_update_dsp_preference(MCPXAPUState *d);
 void mcpx_apu_dsp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME]);
+void mcpx_apu_vp_bind_sample_page(MCPXAPUState *d, uint32_t slot,
+                                  uint32_t physical_page, uint32_t guest_page);
 
 /* Debug globals */
 extern MCPXAPUState *g_state;

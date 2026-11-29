@@ -15,6 +15,7 @@ def test_saved_incdec_result_compiled():
     code='''#include <stdint.h>
 #include <stdio.h>
 static uint32_t eax,esp;
+static uint32_t g_current_guest_function;
 #define LO8(v) ((uint8_t)(v))
 #define LO16(v) ((uint16_t)(v))
 #define ZX8(v) ((uint32_t)(uint8_t)(v))

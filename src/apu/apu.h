@@ -36,6 +36,10 @@ int mcpx_apu_irq_pending(void *opaque);
  * NULL restores the standalone low-RAM default. Other DMA domains are unchanged. */
 void mcpx_apu_set_voice_memory(MCPXAPUState *d, uint8_t *base, size_t size);
 
+/* Bind separately audited DSP descriptor/payload memory before execution.
+ * NULL disables bootstrap access; invalid ranges never wrap into low RAM. */
+void mcpx_apu_set_dsp_memory(MCPXAPUState *d, uint8_t *base, size_t size);
+
 /* Play a 440Hz test tone through the APU pipeline to verify audio output.
  * Directly programs a voice without going through DirectSound. */
 void mcpx_apu_play_test_tone(MCPXAPUState *d);

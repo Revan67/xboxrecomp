@@ -16,6 +16,7 @@
 
 #define _GNU_SOURCE   /* FNM_CASEFOLD */
 #include "kernel.h"
+#include "kernel_file_flush.h"
 #include <stddef.h>
 #include <string.h>
 #include <stdio.h>
@@ -646,12 +647,7 @@ NTSTATUS __stdcall xbox_NtQueryVolumeInformationFile(
 
 NTSTATUS __stdcall xbox_NtFlushBuffersFile(HANDLE FileHandle, PXBOX_IO_STATUS_BLOCK IoStatusBlock)
 {
-    FlushFileBuffers(FileHandle);
-    if (IoStatusBlock) {
-        IoStatusBlock->Status = STATUS_SUCCESS;
-        IoStatusBlock->Information = 0;
-    }
-    return STATUS_SUCCESS;
+    return xbox_flush_file_checked(FileHandle, IoStatusBlock);
 }
 
 NTSTATUS __stdcall xbox_NtQueryFullAttributesFile(

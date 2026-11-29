@@ -13,6 +13,7 @@ def test_sar_width_and_carry_compiled():
     code='''#include <stdint.h>
     #include <stdio.h>
     static uint32_t eax,ecx,edx,esp;
+    static uint32_t g_current_guest_function;
     #define LO8(v) ((uint8_t)(v))
     #define LO16(v) ((uint16_t)(v))
     #define SET_LO8(v,x) ((v)=((v)&0xffffff00u)|(uint8_t)(x))

@@ -27,6 +27,15 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
 from tools.recomp.manual_scan import scan, strip_disabled, definition_names  # noqa: E402
 
+def test_wrapper_call_name_does_not_call_generated_body():
+    from tools.recomp.lifter import Lifter
+    lifter = object.__new__(Lifter)
+    lifter.func_db = {0x44000: {"name": "sub_00044000_gen", "call_name": "sub_00044000"}}
+    lifter.label_db = {}
+    lifter.referenced_calls = {}
+    assert lifter._call_target_name(0x44000) == "sub_00044000"
+    assert lifter.referenced_calls[0x44000] == "sub_00044000"
+
 
 SAMPLE = """\
 #include "recomp_funcs.h"

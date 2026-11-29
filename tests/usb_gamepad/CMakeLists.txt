@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.20)
+project(usb_gamepad_test C)
+set(CMAKE_C_STANDARD 11)
+add_executable(usb_gamepad_test test_main.c ../../src/usb/usb_gamepad.c)
+target_include_directories(usb_gamepad_test PRIVATE ../../src ../../src/usb ../../src/input)
+enable_testing()
+add_test(NAME usb_gamepad_test COMMAND usb_gamepad_test)

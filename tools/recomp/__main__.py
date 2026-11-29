@@ -215,6 +215,8 @@ def main():
                         help="JSON list of addresses to emit an entry trace "
                              "for (RECOMP_TRACE_ENTER). For bring-up: shows "
                              "which call in an init chain is not returning")
+    parser.add_argument("--trace-unresolved", action="store_true",
+                        help="Diagnostic stub-entry traces (bounded by runtime RECOMP_TRACE_BUDGET)")
     parser.add_argument("--seh-prolog", metavar="ADDR",
                         help="Address of __SEH_prolog (hex). Auto-detected if omitted")
     parser.add_argument("--seh-epilog", metavar="ADDR",
@@ -274,6 +276,7 @@ def main():
         seh_prolog=int(args.seh_prolog, 16) if args.seh_prolog else None,
         seh_epilog=int(args.seh_epilog, 16) if args.seh_epilog else None,
     )
+    translator.translator.trace_unresolved = args.trace_unresolved
 
     t_load = time.time() - t0
     print(f"Loaded {len(translator.func_db)} functions, "
@@ -413,6 +416,7 @@ def main():
             # still needed) -- just rename them so the emitted body is sub_X_gen.
             for addr in wrap & known:
                 translator.func_db[addr]["name"] = f"sub_{addr:08X}_gen"
+                translator.func_db[addr]["call_name"] = f"sub_{addr:08X}"
 
             # skip - wrap: defined by hand and not wrapped -> declare-only, which
             # is exactly what membership in `manual` produces.

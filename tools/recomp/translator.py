@@ -1640,6 +1640,9 @@ class BatchTranslator:
         # linking; hitting one at runtime is a silent no-op, so they are
         # reported and written to their own file rather than hidden among the
         # translated chunks.
+        for addr, info in func_list:
+            if info.get("call_name"):
+                manual_decls[addr] = info["call_name"]
         defined = {name for _, name, _ in translations}
         defined |= set(manual_decls.values())   # hand-written, but defined
         unresolved = {
@@ -1824,8 +1827,10 @@ class BatchTranslator:
             for addr in sorted(unresolved):
                 popped = self.translator._stub_ret_bytes(addr)
                 note = (f"ret {popped}" if popped else "not detected")
+                observe = (f'RECOMP_TRACE_ENTER("unresolved_stub", 0x{addr:08X}u); '
+                           if getattr(self.translator, "trace_unresolved", False) else "")
                 stub_lines.append(
-                    f"void {unresolved[addr]}(void) {{ g_esp += {4 + popped}; "
+                    f"void {unresolved[addr]}(void) {{ {observe}g_esp += {4 + popped}; "
                     f"/* 0x{addr:08X}: {note} */ }}"
                 )
             stub_lines.append("")
@@ -1849,7 +1854,7 @@ class BatchTranslator:
         # Sorted by address: recomp_lookup binary-searches this array, so an
         # appended entry would silently break every lookup past it.
         dispatch_entries = sorted(
-            list(translations) + [(addr, name, None)
+            [entry for entry in translations if entry[0] not in manual_decls] + [(addr, name, None)
                                   for addr, name in manual_decls.items()],
             key=lambda e: e[0])
         dispatch_path = os.path.join(output_dir, f"{prefix}_dispatch.c")

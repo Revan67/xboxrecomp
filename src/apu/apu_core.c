@@ -93,6 +93,17 @@ void mcpx_apu_set_voice_memory(MCPXAPUState *d, uint8_t *base, size_t size)
     qemu_mutex_unlock(&d->lock);
 }
 
+void mcpx_apu_set_dsp_memory(MCPXAPUState *d, uint8_t *base, size_t size)
+{
+    if (!d) return;
+    qemu_mutex_lock(&d->lock);
+    d->dsp_memory = base;
+    d->dsp_memory_size = base ? size : 0;
+    if (d->gp.dsp) d->gp.dsp->bootstrap_loaded = false;
+    if (d->ep.dsp) d->ep.dsp->bootstrap_loaded = false;
+    qemu_mutex_unlock(&d->lock);
+}
+
 /* ============================================================
  * MMIO Read / Write
  * ============================================================ */
@@ -133,6 +144,20 @@ void mcpx_apu_write(void *opaque, hwaddr addr, uint64_t val,
     (void)size;
 
     switch (addr) {
+    case NV_PAPU_VPSGEADDR:
+        qemu_mutex_lock(&d->lock);
+        memset(d->vp.inbuf_guest_page, 0, sizeof(d->vp.inbuf_guest_page));
+        qatomic_set(&d->regs[addr], (uint32_t)val);
+        qemu_mutex_unlock(&d->lock);
+        break;
+    case NV_PAPU_GPSADDR:
+    case NV_PAPU_GPSMAXSGE:
+        /* Serialize GP mapping register writes with reset and frame work.
+         * Guest RAM scatter-gather entries have a separate lifetime. */
+        qemu_mutex_lock(&d->lock);
+        qatomic_set(&d->regs[addr], (uint32_t)val);
+        qemu_mutex_unlock(&d->lock);
+        break;
     case NV_PAPU_ISTS:
         qatomic_and(&d->regs[NV_PAPU_ISTS], ~(uint32_t)val);
         update_irq(d);
@@ -664,8 +689,14 @@ void mcpx_apu_dispatch_mmio(MCPXAPUState *d, hwaddr addr, uint64_t val,
         if (is_write) {
             mcpx_apu_write(d, addr, val, size);
         }
+    } else if ((addr >= 0x30000 && addr < 0x40000) ||
+             (addr >= 0x50000 && addr < 0x60000)) {
+        uint32_t value = (uint32_t)val;
+        qemu_mutex_lock(&d->lock);
+        mcpx_apu_dsp_mmio(d, addr < 0x40000, (uint32_t)addr & 0xffff,
+                          size, is_write, &value);
+        qemu_mutex_unlock(&d->lock);
     }
-    /* GP (0x30000) and EP (0x50000) regions ignored for now */
 }
 
 /* ============================================================
@@ -680,6 +711,15 @@ uint64_t mcpx_apu_mmio_read(MCPXAPUState *d, uint64_t addr, unsigned int size)
         return mcpx_apu_vp_read(d, addr - 0x20000, size);
     } else if (addr < 0x20000) {
         return mcpx_apu_read(d, (hwaddr)addr, size);
+    }
+    if ((addr >= 0x30000 && addr < 0x40000) ||
+        (addr >= 0x50000 && addr < 0x60000)) {
+        uint32_t value = 0;
+        qemu_mutex_lock(&d->lock);
+        mcpx_apu_dsp_mmio(d, addr < 0x40000, (uint32_t)addr & 0xffff,
+                          size, false, &value);
+        qemu_mutex_unlock(&d->lock);
+        return value;
     }
     return 0;
 }

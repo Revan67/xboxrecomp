@@ -96,6 +96,8 @@ uint32_t xbox_ReserveAlloc(uint32_t size, uint32_t align);
  * stay out of this range. */
 extern uint32_t g_xbox_image_lo;
 extern uint32_t g_xbox_image_hi;
+/* Exact successfully loaded XBE section coverage, not the image envelope. */
+int xbox_IsLoadedImageSpan(uint32_t address, uint32_t length);
 
 extern uint32_t g_xbox_code_lo;
 extern uint32_t g_xbox_code_hi;

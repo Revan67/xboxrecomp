@@ -21,6 +21,7 @@
 
 #include "apu_state.h"
 #include "fpconv.h"
+#include "apu_vp_sample_backing.h"
 
 /* #define DEBUG_MCPX */
 
@@ -205,6 +206,18 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
 
     case NV1BA0_PIO_VOICE_ON: {
         selected_handle = argument & NV1BA0_PIO_VOICE_ON_HANDLE;
+        if (getenv("RECOMP_VOICE_START_TRACE")) {
+            static unsigned traced;
+            if (traced++ < 96) {
+                fprintf(stderr,"[VOICE-START] v=%u arg=%08X fmt=%08X ba=%08X ebo=%08X lbo=%08X pitch_link=%08X\n",
+                    selected_handle,argument,
+                    voice_get_mask(d,(uint16_t)selected_handle,NV_PAVS_VOICE_CFG_FMT,0xffffffffu),
+                    voice_get_mask(d,(uint16_t)selected_handle,NV_PAVS_VOICE_CUR_PSL_START,0xffffffffu),
+                    voice_get_mask(d,(uint16_t)selected_handle,NV_PAVS_VOICE_PAR_NEXT,0xffffffffu),
+                    voice_get_mask(d,(uint16_t)selected_handle,NV_PAVS_VOICE_CUR_PSH_SAMPLE,0xffffffffu),
+                    voice_get_mask(d,(uint16_t)selected_handle,NV_PAVS_VOICE_TAR_PITCH_LINK,0xffffffffu));
+            }
+        }
 
         bool locked = is_voice_locked(d, (uint16_t)selected_handle);
         if (!locked) voice_lock(d, (uint16_t)selected_handle, true);
@@ -435,6 +448,8 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
         break;
 
     case NV1BA0_PIO_SET_CURRENT_INBUF_SGE_OFFSET: {
+        if (d->vp.inbuf_sge_handle < 0x800)
+            d->vp.inbuf_guest_page[d->vp.inbuf_sge_handle] = 0;
         hwaddr sge_address =
             d->regs[NV_PAPU_VPSGEADDR] + d->vp.inbuf_sge_handle * 8;
         stl_le_phys(address_space_memory, sge_address,
@@ -576,7 +591,22 @@ void mcpx_apu_vp_write(void *opaque, hwaddr addr, uint64_t val,
     (void)size;
 
     /* Dispatch known methods through fe_method */
+    const bool input_sge = addr == NV1BA0_PIO_SET_CURRENT_INBUF_SGE ||
+                           addr == NV1BA0_PIO_SET_CURRENT_INBUF_SGE_OFFSET;
+    if (input_sge) qemu_mutex_lock(&d->lock);
     fe_method(d, (uint32_t)addr, (uint32_t)val);
+    if (input_sge) qemu_mutex_unlock(&d->lock);
+}
+
+void mcpx_apu_vp_bind_sample_page(MCPXAPUState *d, uint32_t slot,
+                                  uint32_t physical_page, uint32_t guest_page)
+{
+    qemu_mutex_lock(&d->lock);
+    fe_method(d, NV1BA0_PIO_SET_CURRENT_INBUF_SGE, slot);
+    fe_method(d, NV1BA0_PIO_SET_CURRENT_INBUF_SGE_OFFSET, physical_page);
+    if (slot < 0x800)
+        d->vp.inbuf_guest_page[slot] = guest_page;
+    qemu_mutex_unlock(&d->lock);
 }
 
 /* ============================================================
@@ -842,6 +872,10 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
     block_size *= samples_per_block;
 
     int sample_count = 0;
+    static unsigned source_trace_samples;
+    const bool trace_source = d->gp_bootstrap_loads >= 2 && v >= 64 && v <= 67 &&
+                              source_trace_samples < 256 &&
+                              getenv("RECOMP_VP_SOURCE_TRACE") != NULL;
     for (; (sample_count < num_samples_requested) && (cbo <= ebo);
          sample_count++, cbo++) {
         if (adpcm) {
@@ -877,12 +911,15 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
             }
         } else {
             hwaddr addr;
+            uint32_t guest_page = 0;
             if (stream) {
                 addr = segment_offset + cbo * block_size;
             } else {
                 uint32_t linear_addr = ba + cbo * (uint32_t)block_size;
                 addr = get_data_ptr(d->regs[NV_PAPU_VPSGEADDR], 0xFFFFFFFF,
                                     linear_addr);
+                if (linear_addr / TARGET_PAGE_SIZE < 0x800)
+                    guest_page = d->vp.inbuf_guest_page[linear_addr / TARGET_PAGE_SIZE];
             }
 
             for (unsigned int channel = 0; channel < channels; channel++) {
@@ -894,7 +931,14 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
                     fval = uint8_to_float((uint8_t)(ival & 0xff));
                     break;
                 case NV_PAVS_VOICE_CFG_FMT_SAMPLE_SIZE_S16:
-                    ival = lduw_le_phys(address_space_memory, addr);
+                    if (guest_page) {
+                        const uint8_t *sample = mcpx_vp_sample_backing(
+                            guest_page, (uint32_t)addr & ~0xfffu, addr & 0xfffu, 2,
+                            d->ram_ptr, 0x4000000, d->voice_memory, d->voice_memory_size);
+                        ival = sample ? (uint32_t)(sample[0] | (sample[1] << 8)) : 0;
+                    } else {
+                        ival = lduw_le_phys(address_space_memory, addr);
+                    }
                     fval = int16_to_float((int16_t)(ival & 0xffff));
                     break;
                 case NV_PAVS_VOICE_CFG_FMT_SAMPLE_SIZE_S24:
@@ -906,10 +950,29 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
                     fval = int32_to_float(ival);
                     break;
                 default:
+                    ival = 0;
                     fval = 0.0f;
                     break;
                 }
                 samples[sample_count][channel] = fval;
+                if (trace_source && source_trace_samples < 256) {
+                    ++source_trace_samples;
+                    /* Diagnostic view of the contiguous bank only. The
+                     * actual sample fetch above still uses its existing path. */
+                    int contiguous = -1;
+                    if (sample_size == NV_PAVS_VOICE_CFG_FMT_SAMPLE_SIZE_S16 &&
+                        d->voice_memory && addr < d->voice_memory_size &&
+                        d->voice_memory_size - (size_t)addr >= 2) {
+                        const uint8_t *bytes = d->voice_memory + (size_t)addr;
+                        contiguous = bytes[0] | (bytes[1] << 8);
+                    }
+                    fprintf(stderr, "[VP-SOURCE] frame=%u voice=%u stream=%u channel=%u "
+                            "ba=%08x cbo=%u block=%zu sge=%08x pa=%08x format=%u raw=%08x decoded=%.9g contiguous=%d\n",
+                            (unsigned)d->ep_frame_div, (unsigned)v, (unsigned)stream,
+                            channel, ba, cbo, block_size,
+                            d->regs[NV_PAPU_VPSGEADDR], (uint32_t)addr,
+                            sample_size, ival, (double)fval, contiguous);
+                }
                 addr += container_size;
             }
         }
@@ -1138,6 +1201,21 @@ static void voice_process(MCPXAPUState *d,
         }
     }
 
+    /* Bounded diagnostic for the four looping voices identified in the
+     * New Game trace. Record their actual contributions before clipping. */
+    static FILE *voice_trace;
+    static bool voice_trace_initialized;
+    static unsigned voice_trace_records;
+    if (!voice_trace_initialized) {
+        const char *path = getenv("RECOMP_VP_CONTRIBUTIONS");
+        voice_trace_initialized = true;
+        if (path && *path)
+            voice_trace = fopen(path, "wbx");
+    }
+    const bool trace_voice = voice_trace && d->gp_bootstrap_loads >= 2 &&
+                             v >= 64 && v <= 67;
+    float contribution[2][NUM_SAMPLES_PER_FRAME] = {{0}};
+
     /* Mix into bins */
     for (int b = 0; b < 8; b++) {
         float g = ea_value;
@@ -1149,7 +1227,20 @@ static void voice_process(MCPXAPUState *d,
         }
         g *= attenuate(vol[b]) / hr;
         for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
-            mixbins[bin[b]][i] += g * samples[i][b % channels];
+            float value = g * samples[i][b % channels];
+            mixbins[bin[b]][i] += value;
+            if (trace_voice)
+                contribution[bin[b] & 1][i] += value;
+        }
+    }
+
+    if (trace_voice) {
+        const uint32_t identity[] = {(uint32_t)d->ep_frame_div, v};
+        if (fwrite(identity, sizeof(identity), 1, voice_trace) != 1 ||
+            fwrite(contribution, sizeof(contribution), 1, voice_trace) != 1 ||
+            ++voice_trace_records == 4096) {
+            fclose(voice_trace);
+            voice_trace = NULL;
         }
     }
 

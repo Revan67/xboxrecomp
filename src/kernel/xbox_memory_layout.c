@@ -1018,6 +1018,20 @@ ptrdiff_t g_xbox_mem_offset = 0;
  * nothing breaks before the title is loaded. */
 uint32_t g_xbox_image_lo = 0;
 uint32_t g_xbox_image_hi = 0;
+static struct { uint32_t address, length; } g_loaded_image_spans[64];
+static unsigned g_loaded_image_span_count;
+
+int xbox_IsLoadedImageSpan(uint32_t address, uint32_t length)
+{
+    if (!length) return 0;
+    for (unsigned i = 0; i < g_loaded_image_span_count; ++i) {
+        uint32_t base = g_loaded_image_spans[i].address;
+        uint32_t size = g_loaded_image_spans[i].length;
+        if (address >= base && (uint64_t)address + length <= (uint64_t)base + size)
+            return 1;
+    }
+    return 0;
+}
 uint32_t g_xbox_code_lo = 0;
 uint32_t g_xbox_code_hi = 0;
 
@@ -1763,6 +1777,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
         size_t total_bytes = 0;
 
         if (num_sections > 64) num_sections = 64;  /* sanity cap */
+        g_loaded_image_span_count = 0;
 
         fprintf(stderr, "  XBE sections: %u (headers at file offset 0x%08X)\n",
                 num_sections, sect_headers_off);
@@ -1814,6 +1829,11 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
                         "the %zu-byte image -- left zeroed\n",
                         si, sec_name, sec_raw_off, copy_size, xbe_size);
                 sections_short++;
+            }
+
+            if (have_data && sec_vsize && g_loaded_image_span_count < 64) {
+                g_loaded_image_spans[g_loaded_image_span_count].address = sec_va;
+                g_loaded_image_spans[g_loaded_image_span_count++].length = sec_vsize;
             }
 
             /* Every loaded section, executable or not. Anything that writes

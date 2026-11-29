@@ -5,13 +5,23 @@
 # Global Processor (GP): Stub - effects bypass
 # Encode Processor (EP): Stub - direct mixbin passthrough
 
+set(THIRDAGE_APU_RESEARCH_SOURCE "" CACHE FILEPATH "Explicit isolated APU research overlay; empty for normal bypass")
+set(APU_DSP_SOURCE apu_dsp.c)
+if(THIRDAGE_APU_RESEARCH_SOURCE)
+    if(CMAKE_BINARY_DIR STREQUAL "${CMAKE_SOURCE_DIR}/build")
+        message(FATAL_ERROR "Research overlay requires a separate binary directory")
+    endif()
+    set(APU_DSP_SOURCE "${THIRDAGE_APU_RESEARCH_SOURCE}")
+endif()
 add_library(xbox_apu STATIC
     apu_core.c
     apu_vp.c
-    apu_dsp.c
+    ${APU_DSP_SOURCE}
     apu_mmio_hook.c
     apu_xaudio2.c
 )
+add_subdirectory(dsp)
+target_link_libraries(xbox_apu PRIVATE xbox_dsp_interpreter)
 
 target_include_directories(xbox_apu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 

@@ -32,6 +32,48 @@ static IXAudio2               *g_xa2 = NULL;
 static IXAudio2MasteringVoice *g_xa2_master = NULL;
 static IXAudio2SourceVoice    *g_xa2_source = NULL;
 static int16_t                 g_xa2_bufs[XA2_NUM_BUFS][XA2_BUF_SAMPLES][2];
+
+/* Explicit bounded capture of successfully submitted pre-master PCM. This
+ * observes the existing output path; it neither substitutes samples nor plays
+ * a second stream. CREATE_NEW prevents overwriting private evidence. */
+static HANDLE g_pcm_capture = INVALID_HANDLE_VALUE;
+static uint32_t g_pcm_capture_frames;
+static int g_pcm_capture_checked;
+static void pcm_capture_close(void)
+{
+    if (g_pcm_capture != INVALID_HANDLE_VALUE) {
+        CloseHandle(g_pcm_capture); g_pcm_capture = INVALID_HANDLE_VALUE;
+        fprintf(stderr,"[PCM-CAPTURE] closed frames=%u tick_ms=%llu\n",
+                g_pcm_capture_frames,(unsigned long long)GetTickCount64());
+    }
+}
+static void pcm_capture_submit(const int16_t *samples, unsigned frames)
+{
+    const unsigned maximum = 48000u * 90u;
+    if (!g_pcm_capture_checked) {
+        const char *path = getenv("RECOMP_PCM_CAPTURE");
+        g_pcm_capture_checked = 1;
+        if (path && *path) {
+            g_pcm_capture = CreateFileA(path,GENERIC_WRITE,0,NULL,CREATE_NEW,
+                                       FILE_ATTRIBUTE_NORMAL,NULL);
+            if (g_pcm_capture == INVALID_HANDLE_VALUE) {
+                fprintf(stderr,"[PCM-CAPTURE] cannot create new capture; stopping\n");
+                fflush(stderr); ExitProcess(3);
+            }
+            fprintf(stderr,"[PCM-CAPTURE] opened s16le stereo 48000Hz max_seconds=90 tick_ms=%llu\n",
+                    (unsigned long long)GetTickCount64());
+        }
+    }
+    if (g_pcm_capture == INVALID_HANDLE_VALUE) return;
+    if (frames > maximum-g_pcm_capture_frames) frames=maximum-g_pcm_capture_frames;
+    DWORD bytes=frames*4u, written=0;
+    if (!WriteFile(g_pcm_capture,samples,bytes,&written,NULL) || written!=bytes) {
+        fprintf(stderr,"[PCM-CAPTURE] incomplete write; closing diagnostic\n");
+        pcm_capture_close(); return;
+    }
+    g_pcm_capture_frames+=frames;
+    if (g_pcm_capture_frames==maximum) pcm_capture_close();
+}
 static int                     g_xa2_next_buf = 0;
 static int                     g_xa2_initialized = 0;
 static int                     g_xa2_frames_written = 0;
@@ -78,6 +120,22 @@ int xa2_init(void)
         goto fail;
     }
 
+    /* Diagnostic output-only control: keep sample generation/submission and
+     * pacing intact, but silence the final mastering voice before playback.
+     * Fail closed instead of risking an audible diagnostic after mute failure. */
+    {
+        const char *mute = getenv("RECOMP_AUDIO_MUTE");
+        if (mute && strcmp(mute, "1") == 0) {
+            hr = g_xa2_master->lpVtbl->SetVolume(g_xa2_master, 0.0f,
+                                               XAUDIO2_COMMIT_NOW);
+            if (FAILED(hr)) {
+                fprintf(stderr, "[XA2] Diagnostic mute failed; stopping process\n");
+                fflush(stderr);
+                ExitProcess(3);
+            }
+            fprintf(stderr, "[XA2] Diagnostic mastering-voice mute applied\n");
+        }
+    }
     hr = IXAudio2SourceVoice_Start(g_xa2_source, 0, XAUDIO2_COMMIT_NOW);
     if (FAILED(hr)) {
         fprintf(stderr, "[XA2] Start failed: 0x%08lX\n", hr);
@@ -101,6 +159,7 @@ fail:
 
 void xa2_shutdown(void)
 {
+    pcm_capture_close();
     if (g_xa2_source) {
         IXAudio2SourceVoice_Stop(g_xa2_source, 0, XAUDIO2_COMMIT_NOW);
         IXAudio2SourceVoice_FlushSourceBuffers(g_xa2_source);
@@ -171,6 +230,8 @@ int xa2_submit_samples(const int16_t *samples, int num_samples)
 
     hr = IXAudio2SourceVoice_SubmitSourceBuffer(g_xa2_source, &xbuf, NULL);
     if (FAILED(hr)) return 0;
+
+    pcm_capture_submit(g_xa2_bufs[idx][0], (unsigned)copy_samples);
 
     g_xa2_next_buf = (idx + 1) % XA2_NUM_BUFS;
     g_xa2_frames_written++;

@@ -7,6 +7,8 @@
  * that decides how the rest gets built.
  */
 #include "ohci.h"
+#include "ohci_irq_guard.h"
+#include "ohci_dma_memory.h"
 #include "../platform/mmio_decode.h"
 #include "../kernel/xbox_memory_layout.h"
 #include "usb_gamepad.h"
@@ -367,46 +369,38 @@ static int     g_ctrl_sent;
  */
 /* The contiguous (physical-mirror) window. Mapped separately from main RAM
  * and far above it, so a size check against the mapped RAM size rejects it. */
-#define OHCI_CONTIG_BASE 0x80000000u
-#define OHCI_CONTIG_SIZE (64u * 1024u * 1024u)
+static uint8_t *guest_ptr(uint32_t va, uint32_t bytes)
+{
+    size_t size = 0;
+    uint8_t *bank = xbox_GetContiguousMemoryBase(&size);
+    return ohci_dma_memory(bank, size, va, bytes);
+}
 
 static int guest_ok(uint32_t va, uint32_t bytes)
 {
-    size_t mapped = xbox_GetMappedSize();
+    return guest_ptr(va, bytes) != NULL;
+}
 
-    if (va == 0 || mapped == 0)
-        return 0;
-    /* Descriptors live where a driver puts DMA memory, and on Xbox that is
-     * MmAllocateContiguousMemory -- the contiguous window, not low RAM. The
-     * bound below reads as "is this in RAM", which is not the question: the
-     * window is mapped too, at the same offset, and is exactly where the Xbox
-     * USB stack builds its endpoint and transfer descriptors. Rejecting it
-     * made every rd32 return 0 and every wr32 a no-op, so the walker looked at
-     * an empty list and the driver waited forever for a done queue that could
-     * not be written. DDS9's first control transfer sits at 0x80408940. */
-    if (va >= OHCI_CONTIG_BASE
-            && (uint64_t)va + bytes <= (uint64_t)OHCI_CONTIG_BASE
-                                     + OHCI_CONTIG_SIZE)
-        return 1;
-    return (uint64_t)va + bytes <= (uint64_t)mapped;
+static uint8_t *payload_ptr(uint32_t address, uint32_t bytes)
+{
+    size_t bank_size = 0;
+    uint8_t *bank = xbox_GetContiguousMemoryBase(&bank_size);
+    return ohci_dma_payload(xbox_GetMemoryBase(), xbox_GetMappedSize(),
+                            bank, bank_size, address, bytes,
+                            xbox_IsLoadedImageSpan(address, bytes));
 }
 
 static uint32_t rd32(uint32_t va)
 {
-    if (!guest_ok(va, 4))
-        return 0;
-    return *(uint32_t *)((uint8_t *)xbox_GetMemoryOffset() + va);
+    const uint8_t *p = guest_ptr(va, 4);
+    uint32_t value = 0;
+    if (p) memcpy(&value, p, sizeof(value));
+    return value;
 }
 static void wr32(uint32_t va, uint32_t v)
 {
-    if (!guest_ok(va, 4))
-        return;
-    *(uint32_t *)((uint8_t *)xbox_GetMemoryOffset() + va) = v;
-}
-static uint8_t *guest_ptr(uint32_t va, uint32_t bytes)
-{
-    return guest_ok(va, bytes)
-         ? (uint8_t *)xbox_GetMemoryOffset() + va : NULL;
+    uint8_t *p = guest_ptr(va, 4);
+    if (p) memcpy(p, &v, sizeof(v));
 }
 
 /* Move one transfer descriptor. Returns the condition code to report. */
@@ -432,8 +426,8 @@ static uint32_t ohci_do_td(OhciController *hc, uint32_t ed0, uint32_t td)
     if (dp == TD_DP_SETUP) {
         /* Eight bytes of setup, kept for the data stage that follows. */
         if (len >= 8) {
-            const uint8_t *p = guest_ptr(cbp, 8);
-            if (!p) return TD_CC_NOERROR;
+            const uint8_t *p = payload_ptr(cbp, 8);
+            if (!p) return TD_CC_STALL;
             g_setup.bmRequestType = p[0];
             g_setup.bRequest      = p[1];
             g_setup.wValue        = (uint16_t)(p[2] | (p[3] << 8));
@@ -474,9 +468,11 @@ static uint32_t ohci_do_td(OhciController *hc, uint32_t ed0, uint32_t td)
             n = g_ctrl_len - g_ctrl_sent;
             if (n > len) n = len;
             if (n < 0) n = 0;
-            if (n > 0 && guest_ptr(cbp, (uint32_t)n))
-                memcpy(guest_ptr(cbp, (uint32_t)n),
-                       g_ctrl_buf + g_ctrl_sent, (size_t)n);
+            if (n > 0) {
+                uint8_t *destination = payload_ptr(cbp, (uint32_t)n);
+                if (!destination) return TD_CC_STALL;
+                memcpy(destination, g_ctrl_buf + g_ctrl_sent, (size_t)n);
+            }
             g_ctrl_sent += n;
             moved = n;
             if (s_trace && n > 0) {
@@ -489,8 +485,11 @@ static uint32_t ohci_do_td(OhciController *hc, uint32_t ed0, uint32_t td)
             uint8_t rep[32];
             int n = usb_gamepad_report(rep, (int)sizeof rep);
             if (n > len) n = len;
-            if (n > 0 && guest_ptr(cbp, (uint32_t)n))
-                memcpy(guest_ptr(cbp, (uint32_t)n), rep, (size_t)n);
+            if (n > 0) {
+                uint8_t *destination = payload_ptr(cbp, (uint32_t)n);
+                if (!destination) return TD_CC_STALL;
+                memcpy(destination, rep, (size_t)n);
+            }
             moved = n;
         }
     } else {
@@ -773,8 +772,7 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
      * because the fault was in the runtime rather than in the title. */
     unsigned waited = 0;
     int plugged = 0;
-    uint32_t last_status = 0;
-    unsigned repeats = 0;
+    OhciIrqGuard irq_guard = {0};
 
     (void)unused;
     {
@@ -886,24 +884,22 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
          * this stops on its own -- and if it ever does not, the cap below says
          * so rather than spinning the ISR forever. */
         status = hc->reg[HcInterruptStatus / 4] & enable & 0x7Fu;
-        if (!status)
+        if (!status) {
+            ohci_irq_guard_observe(&irq_guard, 0, 0);
             continue;
+        }
 
         /* A stuck source is one the handler never clears, which shows up as
          * the same status delivered over and over. Counting deliveries alone
          * would trip on a device that is simply busy. */
-        if (status == last_status) {
-            if (++repeats > 200) {
-                fprintf(stderr, "  [OHCI0] status %08X delivered 200 times "
-                                "without being cleared; stopping\n", status);
-                fflush(stderr);
-                break;
-            }
-        } else {
-            last_status = status;
-            repeats = 0;
-        }
         ohci_raise(hc, status);
+        if (ohci_irq_guard_observe(&irq_guard, status,
+                                  hc->reg[HcInterruptStatus / 4])) {
+            fprintf(stderr, "  [OHCI0] status %08X remains pending after "
+                            "repeated ISR returns; stopping\n", irq_guard.pending);
+            fflush(stderr);
+            break;
+        }
     }
     return 0;
 }

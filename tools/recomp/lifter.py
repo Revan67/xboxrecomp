@@ -1271,7 +1271,8 @@ class Lifter:
         that are not known function starts.
         """
         if addr in self.func_db:
-            name = self.func_db[addr].get("name", f"sub_{addr:08X}")
+            info = self.func_db[addr]
+            name = info.get("call_name", info.get("name", f"sub_{addr:08X}"))
         elif addr in self.label_db:
             name = self.label_db[addr]
         else:

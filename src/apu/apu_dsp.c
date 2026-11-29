@@ -24,9 +24,114 @@
 
 #include "apu_state.h"
 #include "fpconv.h"
+#include "apu_dsp_memory.h"
+#include "apu_dsp_sg.h"
+#include "apu_dsp_probe.h"
 
 #include <stdlib.h>
 #include <string.h>
+#include "apu_vp_capture.h"
+
+static uint8_t *dsp_resolve(void *opaque, uint32_t physical, size_t length,
+                            bool write)
+{
+    MCPXAPUState *d = opaque;
+    (void)write;
+    if (!d->dsp_memory || physical > d->dsp_memory_size ||
+        length > d->dsp_memory_size - physical) return NULL;
+    return d->dsp_memory + physical;
+}
+
+/* Execute a private bootstrap copy only. No callbacks accepting peripheral
+ * operations are attached. Never count this as guest DSP execution. */
+bool mcpx_apu_dsp_probe_bootstrap(const DSPState *dsp, DspExecSnapshot *result)
+{
+    if (!dsp || !result || !dsp->bootstrap_loaded) return false;
+    DspExec *vm = dsp_exec_create(dsp->is_gp);
+    if (!vm) return false;
+    for (unsigned i = 0; i < 0x800; ++i) {
+        if (!dsp_exec_write(vm, 2, i, dsp->core.pram[i])) {
+            dsp_exec_destroy(vm); return false;
+        }
+    }
+    unsigned budget = 10000;
+    while (budget && dsp_exec_step(vm)) --budget;
+    dsp_exec_snapshot(vm, result);
+    dsp_exec_destroy(vm);
+    return true; /* diagnostic obtained, NOT DSP program completion */
+}
+
+/* Transport only; caller holds lock. The MCPX reference bootstrap loads
+ * 0x800 little-endian padded 24-bit words from scratch offset zero. */
+bool mcpx_apu_dsp_bootstrap(MCPXAPUState *d, bool gp)
+{
+    if (!d) return false;
+    DSPState *dsp = gp ? d->gp.dsp : d->ep.dsp;
+    if (!dsp) return false;
+    dsp->bootstrap_loaded = false;
+    uint8_t *image = malloc(0x800 * 4);
+    if (!image) return false;
+    bool ok = mcpx_dsp_sg_transfer(dsp_resolve, d,
+        d->regs[gp ? NV_PAPU_GPSADDR : NV_PAPU_EPSADDR],
+        d->regs[gp ? NV_PAPU_GPSMAXSGE : NV_PAPU_EPSMAXSGE],
+        0, image, 0x800 * 4, false);
+    if (ok) {
+        for (unsigned i = 0; i < 0x800; ++i)
+            dsp->core.pram[i] = (uint32_t)image[i * 4] |
+                ((uint32_t)image[i * 4 + 1] << 8) |
+                ((uint32_t)image[i * 4 + 2] << 16);
+        for (unsigned i = 0; i < DSP_PRAM_SIZE; ++i)
+            dsp->core.pram_opcache[i] = NULL;
+        dsp->bootstrap_loaded = true;
+        if (gp && d->gp_bootstrap_loads < 2)
+            ++d->gp_bootstrap_loads;
+    }
+    free(image);
+    const char *probe = getenv("RECOMP_APU_DSP_BOOT_PROBE");
+    if (ok && probe && !strcmp(probe, "1")) {
+        DspExecSnapshot result = {0};
+        if (mcpx_apu_dsp_probe_bootstrap(dsp, &result))
+            fprintf(stderr, "[APU-DSP-PROBE] %s private-copy instructions=%llu"
+                    " pc=%06X fault=%d reason=%s; NO guest completion or output\n",
+                    gp ? "GP" : "EP", (unsigned long long)result.instructions,
+                    result.pc, result.faulted, result.faulted ? result.reason : "budget exhausted");
+        else fprintf(stderr, "[APU-DSP-PROBE] allocation/image failure; no execution\n");
+    }
+    return ok;
+}
+
+/* Caller holds the APU lock. Unknown registers, including reset/bootstrap,
+ * are diagnosed rather than presented as an implemented DSP operation.
+ * The legacy output path remains until the execution backend is verified. */
+bool mcpx_apu_dsp_mmio(MCPXAPUState *d, bool gp, uint32_t offset,
+                        unsigned size, bool write, uint32_t *value)
+{
+    DSPState *dsp = gp ? d->gp.dsp : d->ep.dsp;
+    uint32_t *word = mcpx_dsp_host_word(dsp, offset, size, NULL);
+    if (dsp && write && offset == NV_PAPU_GPRST && size == 4) {
+        uint32_t *reset = gp ? &d->gp.regs[offset] : &d->ep.regs[offset];
+        uint32_t old = *reset;
+        *reset = *value; /* requested control, not an execution result */
+        if ((*value & 3) != 3) dsp->bootstrap_loaded = false;
+        else if ((old & 3) != 3) {
+            bool loaded = mcpx_apu_dsp_bootstrap(d, gp);
+            fprintf(stderr, "[APU-DSP] %s bootstrap %s; instruction execution"
+                            " and reset semantics remain UNIMPLEMENTED\n",
+                    gp ? "GP" : "EP", loaded ? "loaded" : "FAILED");
+        }
+        /* Loading PRAM is not successful reset or command execution. */
+    }
+    if (word && (!write || mcpx_dsp_host_write(dsp, offset, size, *value))) {
+        if (!write) *value = *word;
+        return true;
+    }
+    /* Count every failure; bound logging so diagnostics cannot flood startup. */
+    if (d->dsp_unsupported_mmio++ < 8)
+        fprintf(stderr, "[APU-DSP] UNIMPLEMENTED/INVALID %s %s offset=%04X size=%u"
+                        " value=%08X; no DSP operation completed\n",
+                gp ? "GP" : "EP", write ? "write" : "read", offset, size, *value);
+    return false;
+}
 
 /* ── DSP command doorbell acknowledgement ────────────────────────────────
  *
@@ -141,6 +246,7 @@ void mcpx_apu_update_dsp_preference(MCPXAPUState *d)
 void mcpx_apu_dsp_frame(MCPXAPUState *d,
                          float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME])
 {
+    vp_capture_once(d,mixbins); /* opt-in snapshot before compatibility ACK/mixdown */
     /* Bypass DSP: take mixbin 0 (front-left) and mixbin 1 (front-right)
      * and write them directly to the monitor frame buffer as the final
      * EP output.
