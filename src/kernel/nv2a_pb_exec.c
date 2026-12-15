@@ -34,6 +34,11 @@
 #include "xbox_memory_layout.h"   /* xbox_Nv2aFrameCounterFlip */
 #include "nv2a_primitive.h"
 #include "nv2a_fixed_transform.h"
+#include "nv2a_projective_clip.h"
+#include "nv2a_texture_address.h"
+#include "nv2a_bc1_filter.h"
+#include "nv2a_color_mask.h"
+#include "nv2a_blend.h"
 #include "nv2a_dma_decode.h"
 #include "nv2a_vertex_program.h"
 #include "nv2a_combiner.h"
@@ -148,9 +153,14 @@ static int surface_write_refused(uint32_t base, uint32_t bytes, const char *what
 #define NV097_SET_SURFACE_FORMAT          0x0208
 #define NV097_SET_SURFACE_PITCH           0x020C
 #define NV097_SET_SURFACE_COLOR_OFFSET    0x0210
+#define NV097_SET_COLOR_MASK              0x0358
 #define NV097_SET_BLEND_ENABLE            0x0304
 #define NV097_SET_BLEND_FUNC_SFACTOR      0x0344
 #define NV097_SET_BLEND_FUNC_DFACTOR      0x0348
+#define NV097_SET_BLEND_COLOR              0x034C
+#define NV097_SET_BLEND_EQUATION           0x0350
+#define NV097_BLEND_FUNC_ADD               0x8006
+#define NV097_BLEND_CONSTANT_ALPHA         0x8003
 #define NV097_BLEND_ZERO                  0x0000
 #define NV097_BLEND_ONE                   0x0001
 #define NV097_BLEND_SRC_ALPHA             0x0302
@@ -228,7 +238,7 @@ typedef struct {
     uint32_t pitch;                     /* bytes per row, from CONTROL1  */
     uint32_t color;                     /* NV097 colour-format code      */
     uint32_t addr_u, addr_v;            /* wrap mode per axis            */
-    uint32_t control;
+    uint32_t control, format_word, filter;
     int      valid;
 } Texture;
 
@@ -252,6 +262,12 @@ static struct {
     uint32_t   draws, verts, nonzero_draws;
     float      min_x, max_x, min_y, max_y;
     uint32_t color_offset, color_base, pitch, format;
+    uint32_t zeta_handle, zeta_offset, zeta_pitch, clear_zeta;
+    uint32_t depth_func, depth_enabled, depth_write, depth_clamp;
+    uint32_t alpha_func, alpha_ref, alpha_enabled, shade_mode;
+    float depth_min, depth_max;
+    unsigned depth_range_written, zeta_clears;
+    uint64_t zeta_passed, zeta_rejected, zeta_written;
     /* The surface the last batch actually drew into. A double-buffered title
      * has already pointed color_offset at the next buffer and cleared it by
      * the time the flip arrives, so dumping the current one dumps the frame
@@ -265,6 +281,9 @@ static struct {
     uint32_t clear_x0, clear_x1, clear_y0, clear_y1;
     uint32_t clear_rect_valid;
     uint32_t blend_enable, blend_sfactor, blend_dfactor;
+    uint32_t blend_color, blend_equation;
+    int blend_constant_alpha;
+    uint32_t color_write_disabled;
     uint32_t clears, unhandled_total;
     uint32_t flip_read, flip_write, flip_modulo, flips;
     uint32_t tris_drawn, tris_skipped_offscreen, batches_untransformed;
@@ -333,12 +352,14 @@ static void update_texture_stage(uint32_t method, uint32_t value)
     switch(off) {
     case 0:t->offset=dma_resolve(value);break;
     case 4:
+        t->format_word=value;
         t->color=(value>>8)&255;
         if(tex_size_from_format(t->color)) {t->width=1u<<((value>>20)&15);t->height=1u<<((value>>24)&15);}
         break;
     case 8:t->addr_u=value&15;t->addr_v=(value>>8)&15;break;
     case 12:t->control=value;break;
     case 16:t->pitch=value>>16;break;
+    case 20:t->filter=value;break;
     case 28:t->width=value>>16;t->height=value&65535;break;
     }
     record_tex_reg(method,value);
@@ -549,7 +570,59 @@ static void dump_surface_bmp(void)
  * for RECOMP_RASTER_TEST. */
 static void raster_triangle(const float a[2], const float b[2],
                             const float c[2], uint32_t argb,
-                            const float uv[4][3][2]);
+                            const float uv[4][3][2], const float reciprocal_w[3], const float depth[3],
+                            uint8_t *zeta, const float colors[3][4]);
+
+static int projective_enabled(void)
+{
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *option = getenv("RECOMP_NV2A_PROJECTIVE");
+        enabled = option && strcmp(option, "1") == 0;
+    }
+    return enabled;
+}
+
+static uint8_t *zeta_surface(uint32_t x_end, uint32_t y_end)
+{
+    uintptr_t memory = (uintptr_t)xbox_GetMemoryOffset();
+    const uint32_t *ramin = (const uint32_t *)(memory + 0xFD700000u);
+    uint32_t ramht = *(volatile uint32_t *)(memory + 0xFD002210u);
+    uint32_t channel = *(volatile uint32_t *)(memory + 0xFD003204u) & 31u;
+    uint32_t instance, physical;
+    if ((s_gpu.format & 0xff0u) != 0x120u || !x_end || !y_end ||
+        (s_gpu.zeta_pitch & 3u) || (uint64_t)x_end * 4 > s_gpu.zeta_pitch ||
+        !nv2a_dma_instance(ramin, 0x100000, ramht, s_gpu.zeta_handle, channel, &instance) ||
+        !nv2a_dma_direct_span(ramin + instance / 4, s_gpu.zeta_offset,
+            (uint64_t)(y_end - 1) * s_gpu.zeta_pitch + (uint64_t)x_end * 4,
+            xbox_ContiguousAllocatedBytes(), &physical)) {
+        static unsigned reports;
+        if (reports++ < 4)
+            fprintf(stderr, "[ZETA] unresolved pitched span fmt=%x handle=%x offset=%x pitch=%u\n",
+                    s_gpu.format, s_gpu.zeta_handle, s_gpu.zeta_offset, s_gpu.zeta_pitch);
+        return NULL;
+    }
+    static unsigned resolved;
+    if (!resolved++)
+        fprintf(stderr, "[ZETA] resolved handle=%x physical=%x pitch=%u verified_extent=%ux%u\n",
+                s_gpu.zeta_handle, physical, s_gpu.zeta_pitch, x_end, y_end);
+    return (uint8_t *)(memory + XBOX_CONTIG_BASE + physical);
+}
+
+static int fragment_compare(uint32_t func, uint32_t depth, uint32_t stored)
+{
+    switch (func) {
+    case 0x0200: return 0;
+    case 0x0201: return depth < stored;
+    case 0x0202: return depth == stored;
+    case 0x0203: return depth <= stored;
+    case 0x0204: return depth > stored;
+    case 0x0205: return depth != stored;
+    case 0x0206: return depth >= stored;
+    case 0x0207: return 1;
+    default: return 0;
+    }
+}
 
 static void clear_surface(uint32_t param)
 {
@@ -557,9 +630,7 @@ static void clear_surface(uint32_t param)
     uint32_t bpp = surface_bpp();
     uint32_t y, x, x0, x1, y0, y1;
 
-    if (!(param & NV097_CLEAR_COLOR_MASK))
-        return;                            /* depth/stencil only */
-    if (!s_gpu.color_offset || !s_gpu.pitch || !s_gpu.clip_h || bpp == 0)
+    if (!s_gpu.clip_w || !s_gpu.clip_h)
         return;
 
     /* CLEAR_RECT stores inclusive endpoints. Intersect it with the active
@@ -577,6 +648,22 @@ static void clear_surface(uint32_t param)
         if (s_gpu.clear_y1 < y1) y1 = s_gpu.clear_y1;
     }
     if (x0 > x1 || y0 > y1)
+        return;
+    if ((param & 3u) && projective_enabled()) {
+        uint8_t *zeta = zeta_surface(x1 + 1, y1 + 1);
+        uint32_t mask = ((param & 1u) ? 0xffffff00u : 0) |
+                        ((param & 2u) ? 0xffu : 0);
+        if (zeta) {
+            ++s_gpu.zeta_clears;
+            for (y = y0; y <= y1; ++y) {
+                uint32_t *row = (uint32_t *)(zeta + (size_t)y * s_gpu.zeta_pitch);
+                for (x = x0; x <= x1; ++x)
+                    row[x] = (row[x] & ~mask) | (s_gpu.clear_zeta & mask);
+            }
+        }
+    }
+    if (!(param & NV097_CLEAR_COLOR_MASK) ||
+        !s_gpu.color_offset || !s_gpu.pitch || bpp == 0)
         return;
     {
         uint32_t base = dma_resolve(s_gpu.color_offset);
@@ -650,7 +737,7 @@ static void clear_surface(uint32_t param)
             a[0] = s_gpu.clip_w * 0.5f; a[1] = s_gpu.clip_h * 0.15f;
             b[0] = s_gpu.clip_w * 0.85f; b[1] = s_gpu.clip_h * 0.85f;
             c[0] = s_gpu.clip_w * 0.15f; c[1] = s_gpu.clip_h * 0.85f;
-            raster_triangle(a, b, c, 0xFFFF00FFu, NULL);  /* magenta: never a clear colour */
+            raster_triangle(a, b, c, 0xFFFF00FFu, NULL, NULL, NULL, NULL, NULL);  /* magenta: never a clear colour */
             if (announced++ == 0)
             fprintf(stderr, "  [GPU] raster self-test: triangle (%.0f,%.0f)"
                             " (%.0f,%.0f) (%.0f,%.0f) into 0x%08X %ubpp\n",
@@ -878,6 +965,86 @@ static int sample_texture_stage(const Texture *tex, uint32_t u, uint32_t v, uint
     }
 }
 
+static int sample_projective_texture(const Texture *tex, float u, float v, uint32_t *argb)
+{
+    if (!isfinite(u) || !isfinite(v)) return 0;
+    return sample_texture_stage(tex, nv2a_address_texel(u, tex->width, tex->addr_u),
+                                nv2a_address_texel(v, tex->height, tex->addr_v), argb);
+}
+
+typedef struct ProjectiveTextureFilter {
+    Nv2aBc1Filter sampler;
+    float u_gradient[2], v_gradient[2];
+    float lod_bias;
+} ProjectiveTextureFilter;
+
+static uint64_t s_filtered_samples, s_filtered_mips;
+static Nv2aBc1Cache s_bc1_cache;
+
+static int render_cache_enabled(void)
+{
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *value = getenv("RECOMP_NV2A_RENDER_CACHE");
+        enabled = value && strcmp(value, "1") == 0;
+    }
+    return enabled;
+}
+
+static void prepare_projective_filter(ProjectiveTextureFilter *out, const Texture *tex,
+                                      const float uv[3][2], const float weights[2][3])
+{
+    uint32_t levels = (tex->format_word >> 16) & 15;
+    uint32_t available = xbox_ContiguousAllocatedBytes();
+    static unsigned diagnostic;
+    if (tex->color == 0x0c && diagnostic++ < 8)
+        fprintf(stderr, "[BC1-PREP] valid=%d format=%08x filter=%08x modes=%u,%u addr=%08x extent=%ux%u available=%x levels=%u\n",
+                tex->valid, tex->format_word, tex->filter, tex->addr_u, tex->addr_v,
+                tex->offset, tex->width, tex->height, available, levels);
+    if (!tex->valid || tex->color != 0x0c ||
+        (tex->format_word & 0xf4) != 0x20 ||
+        (tex->filter & 0x0fff0000) != 0x02060000 ||
+        tex->addr_u < 1 || tex->addr_u > 3 || tex->addr_v < 1 || tex->addr_v > 3 ||
+        tex->offset < XBOX_CONTIG_BASE) return;
+    uint32_t offset = tex->offset - XBOX_CONTIG_BASE;
+    if (offset >= available ||
+        !nv2a_bc1_mips(out->sampler.levels, levels, tex->width, tex->height, available - offset))
+        return;
+    unsigned last = (tex->control >> 6) & 0xfff;
+    unsigned first = (tex->control >> 18) & 0xfff;
+    out->sampler.last = last < levels - 1 ? last : levels - 1;
+    out->sampler.first = first < out->sampler.last ? first : out->sampler.last;
+    out->lod_bias = nv2a_bc1_lod_bias(tex->filter);
+    out->sampler.address_u = tex->addr_u;
+    out->sampler.address_v = tex->addr_v;
+    out->sampler.base = (const uint8_t *)xbox_GetMemoryOffset() + tex->offset;
+    out->sampler.cache = render_cache_enabled() ? &s_bc1_cache : NULL;
+    for (unsigned axis = 0; axis < 2; ++axis) {
+        for (unsigned i = 0; i < 3; ++i) {
+            out->u_gradient[axis] += weights[axis][i] * uv[i][0];
+            out->v_gradient[axis] += weights[axis][i] * uv[i][1];
+        }
+    }
+}
+
+static int sample_projective_filter(const ProjectiveTextureFilter *filter,
+                                     const float w_gradient[2], float divisor,
+                                     float u, float v, uint32_t *argb)
+{
+    if (!isfinite(u) || !isfinite(v)) return 0;
+    float rho2 = 0;
+    for (unsigned axis = 0; axis < 2; ++axis) {
+        float du = (filter->u_gradient[axis] - u * w_gradient[axis]) / divisor;
+        float dv = (filter->v_gradient[axis] - v * w_gradient[axis]) / divisor;
+        rho2 = fmaxf(rho2, du * du + dv * dv);
+    }
+    float lod = nv2a_bc1_biased_lod(rho2, filter->lod_bias);
+    ++s_filtered_samples;
+    if (lod > 0 && filter->sampler.last > 0) ++s_filtered_mips;
+    *argb = nv2a_bc1_trilinear(&filter->sampler, u, v, lod);
+    return 1;
+}
+
 static int sample_texture(uint32_t u,uint32_t v,uint32_t *argb)
 {
     return sample_texture_stage(&s_gpu.tex,u,v,argb);
@@ -979,7 +1146,6 @@ static uint32_t blend_argb(uint32_t src, uint32_t dst)
 {
     uint32_t sa = (src >> 24) & 0xFFu;
     uint32_t sf = 255u, df = 0u;
-    uint32_t c, out = 0;
 
     if (!s_gpu.blend_enable)
         return src;
@@ -992,6 +1158,10 @@ static uint32_t blend_argb(uint32_t src, uint32_t dst)
     case NV097_BLEND_ONE: sf = 255; break;
     case NV097_BLEND_SRC_ALPHA: sf = sa; break;
     case NV097_BLEND_ONE_MINUS_SRC_ALPHA: sf = 255u - sa; break;
+    case NV097_BLEND_CONSTANT_ALPHA:
+        if (!s_gpu.blend_constant_alpha || s_gpu.blend_equation != NV097_BLEND_FUNC_ADD) return src;
+        sf = s_gpu.blend_color >> 24;
+        break;
     default: return src;
     }
     switch (s_gpu.blend_dfactor) {
@@ -999,16 +1169,13 @@ static uint32_t blend_argb(uint32_t src, uint32_t dst)
     case NV097_BLEND_ONE: df = 255; break;
     case NV097_BLEND_SRC_ALPHA: df = sa; break;
     case NV097_BLEND_ONE_MINUS_SRC_ALPHA: df = 255u - sa; break;
+    case NV097_BLEND_CONSTANT_ALPHA:
+        if (!s_gpu.blend_constant_alpha || s_gpu.blend_equation != NV097_BLEND_FUNC_ADD) return src;
+        df = s_gpu.blend_color >> 24;
+        break;
     default: return src;
     }
-    for (c = 0; c < 4; c++) {
-        uint32_t shift = c * 8;
-        uint32_t v = (((src >> shift) & 0xFFu) * sf
-                    + ((dst >> shift) & 0xFFu) * df + 127u) / 255u;
-        if (v > 255u) v = 255u;
-        out |= v << shift;
-    }
-    return out;
+    return nv2a_blend_argb_add(src, dst, sf, df);
 }
 
 static int surface_begin_batch(const uint8_t *mem)
@@ -1030,13 +1197,16 @@ static void put_pixel(uint8_t *mem, uint32_t bpp, int x, int y, uint32_t argb)
         return;
     if (y < (int)s_gpu.clip_y || y >= (int)(s_gpu.clip_y + s_gpu.clip_h))
         return;
+    const uint32_t mask = ~s_gpu.color_write_disabled;
+    if (!mask || (bpp == 2 && !(mask & UINT32_C(0x00ffffff))))
+        return;
     s_gpu.pixels++;
     if ((argb & 0x00FFFFFFu) > (s_gpu.pixel_max & 0x00FFFFFFu))
         s_gpu.pixel_max = argb;
     row = s_surface + (size_t)y * s_gpu.pitch;
     if (bpp == 4) {
         uint32_t *p = (uint32_t *)row + x;
-        *p = blend_argb(argb, *p);
+        *p = nv2a_mask_color(*p, blend_argb(argb, *p), mask);
     } else if (bpp == 2) {
         uint16_t old = ((uint16_t *)row)[x];
         uint32_t dst = 0xFF000000u
@@ -1044,10 +1214,29 @@ static void put_pixel(uint8_t *mem, uint32_t bpp, int x, int y, uint32_t argb)
                      | (((old >>  5) & 0x3Fu) * 255u / 63u <<  8)
                      |  (( old        & 0x1Fu) * 255u / 31u);
         argb = blend_argb(argb, dst);
-        ((uint16_t *)row)[x] = (uint16_t)(((argb >> 8) & 0xF800)
-                                        | ((argb >> 5) & 0x07E0)
-                                        | ((argb >> 3) & 0x001F));
+        uint16_t packed = (uint16_t)(((argb >> 8) & 0xF800)
+                                    | ((argb >> 5) & 0x07E0)
+                                    | ((argb >> 3) & 0x001F));
+        ((uint16_t *)row)[x] =
+            (uint16_t)nv2a_mask_color(old, packed, nv2a_color_write_mask_rgb565(mask));
     }
+}
+
+static uint64_t s_projective_alpha_discards, s_smooth_fragments;
+
+static void write_raster_fragment(uint8_t *memory, uint32_t bpp, int x, int y,
+                                  uint32_t color, int alpha_test,
+                                  uint32_t *zeta_word, uint32_t packed_depth)
+{
+    if (alpha_test && !fragment_compare(s_gpu.alpha_func, color >> 24, s_gpu.alpha_ref)) {
+        ++s_projective_alpha_discards;
+        return;
+    }
+    if (zeta_word && s_gpu.depth_write) {
+        *zeta_word = packed_depth;
+        ++s_gpu.zeta_written;
+    }
+    put_pixel(memory, bpp, x, y, color);
 }
 
 /* Half-space fill. Barycentric edge functions rather than scanline slopes:
@@ -1055,7 +1244,8 @@ static void put_pixel(uint8_t *mem, uint32_t bpp, int x, int y, uint32_t argb)
  * triangles does not silently render nothing. */
 static void raster_triangle(const float a[2], const float b[2],
                             const float c[2], uint32_t argb,
-                            const float uv[4][3][2])
+                            const float uv[4][3][2], const float reciprocal_w[3], const float depth[3],
+                            uint8_t *zeta, const float colors[3][4])
 {
     uint8_t *mem = (uint8_t *)xbox_GetMemoryOffset();
     uint32_t bpp = surface_bpp();
@@ -1063,6 +1253,24 @@ static void raster_triangle(const float a[2], const float b[2],
     int minx, maxx, miny, maxy, x, y;
     int textured = uv && s_gpu.tex.valid;
     int combine = uv && s_gpu.combiner_ready;
+    int double_modulate = combine && nv2a_rc_is_double_modulate(&s_gpu.combiner);
+    static int signed_uv = -1;
+    if (signed_uv < 0) {
+        const char *option = getenv("RECOMP_NV2A_SIGNED_UV");
+        signed_uv = option && strcmp(option, "1") == 0;
+    }
+    int signed_projective = signed_uv && reciprocal_w;
+    static int alpha_opt_in = -1;
+    if (alpha_opt_in < 0) {
+        const char *option = getenv("RECOMP_NV2A_PROJECTIVE_ALPHA");
+        alpha_opt_in = option && strcmp(option, "1") == 0;
+    }
+    int alpha_test = alpha_opt_in && reciprocal_w && s_gpu.alpha_enabled;
+    static int filter_opt_in = -1;
+    if (filter_opt_in < 0) {
+        const char *option = getenv("RECOMP_NV2A_BC1_FILTER");
+        filter_opt_in = option && strcmp(option, "1") == 0;
+    }
     float diffuse[4],specular[4]={0};
     nv2a_rc_unpack(argb,diffuse);
 
@@ -1093,11 +1301,39 @@ static void raster_triangle(const float a[2], const float b[2],
         return;
     }
 
-    if(combine && nv2a_rc_flat_color(&s_gpu.combiner,s_gpu.sample_mask,diffuse,specular,&argb)) {
+    if(combine && !colors && nv2a_rc_flat_color(&s_gpu.combiner,s_gpu.sample_mask,diffuse,specular,&argb)) {
         combine=0;
         textured=0;
     }
 
+    ProjectiveTextureFilter filters[4] = {0};
+    float w_gradient[2] = {0};
+    if (filter_opt_in && reciprocal_w && (textured || combine)) {
+        float gradient[2][3] = {
+            {b[1] - c[1], c[1] - a[1], a[1] - b[1]},
+            {c[0] - b[0], a[0] - c[0], b[0] - a[0]}
+        };
+        for (unsigned axis = 0; axis < 2; ++axis)
+            for (unsigned i = 0; i < 3; ++i) {
+                gradient[axis][i] *= reciprocal_w[i];
+                w_gradient[axis] += gradient[axis][i];
+            }
+        unsigned mask = combine ? s_gpu.sample_mask : 1;
+        for (unsigned i = 0; i < 4; ++i)
+            if (mask & (1u << i))
+                prepare_projective_filter(&filters[i], texture_stage(i), uv[i],
+                                          (const float (*)[3])gradient);
+    }
+
+    static int edge_opt_in = -1;
+    if (edge_opt_in < 0) {
+        const char *option = getenv("RECOMP_NV2A_PROJECTIVE_EDGE_RULE");
+        edge_opt_in = option && strcmp(option, "1") == 0;
+    }
+    const int top_left = edge_opt_in && reciprocal_w && depth;
+    const int edge0 = !top_left || nv2a_projective_top_left(a, b, area);
+    const int edge1 = !top_left || nv2a_projective_top_left(b, c, area);
+    const int edge2 = !top_left || nv2a_projective_top_left(c, a, area);
     for (y = miny; y < maxy; y++) {
         for (x = minx; x < maxx; x++) {
             float px = (float)x + 0.5f, py = (float)y + 0.5f;
@@ -1105,21 +1341,66 @@ static void raster_triangle(const float a[2], const float b[2],
             float w1 = (c[0] - b[0]) * (py - b[1]) - (c[1] - b[1]) * (px - b[0]);
             float w2 = (a[0] - c[0]) * (py - c[1]) - (a[1] - c[1]) * (px - c[0]);
             if (!((w0 >= 0 && w1 >= 0 && w2 >= 0)
-               || (w0 <= 0 && w1 <= 0 && w2 <= 0)))
+               || (w0 <= 0 && w1 <= 0 && w2 <= 0)) ||
+                (w0 == 0 && !edge0) || (w1 == 0 && !edge1) || (w2 == 0 && !edge2))
                 continue;
+            uint32_t *zeta_word = NULL, packed_depth = 0;
+            if (depth) {
+                float z = (w1 * depth[0] + w2 * depth[1] + w0 * depth[2]) / area;
+                float low = (s_gpu.depth_range_written & 1) ? s_gpu.depth_min : 0;
+                float high = (s_gpu.depth_range_written & 2) ? s_gpu.depth_max : 16777215.0f;
+                if (!isfinite(z) || !isfinite(low) || !isfinite(high) || low > high) continue;
+                if (z < low || z > high) {
+                    if (!s_gpu.depth_clamp) continue;
+                    z = fminf(fmaxf(z, low), high);
+                }
+                if (zeta) {
+                    zeta_word = (uint32_t *)(zeta + (size_t)y * s_gpu.zeta_pitch) + x;
+                    uint32_t value = (uint32_t)floor((double)fminf(fmaxf(z, 0), 16777215.0f) + 0.5);
+                    if (!fragment_compare(s_gpu.depth_func, value, *zeta_word >> 8)) {
+                        ++s_gpu.zeta_rejected;
+                        continue;
+                    }
+                    ++s_gpu.zeta_passed;
+                    packed_depth = (value << 8) | (*zeta_word & 0xffu);
+                }
+            }
+            float divisor = area;
+            if (reciprocal_w) {
+                w1 *= reciprocal_w[0];
+                w2 *= reciprocal_w[1];
+                w0 *= reciprocal_w[2];
+                divisor = w1 + w2 + w0;
+                if (!isfinite(divisor) || divisor == 0.0f) continue;
+            }
+            uint32_t fragment_argb = argb;
+            if (colors) {
+                const float weights[3] = {w1, w2, w0};
+                nv2a_projective_diffuse(colors, weights, divisor, diffuse);
+                if (!combine) fragment_argb = nv2a_rc_pack(diffuse);
+                ++s_smooth_fragments;
+            }
             if (combine) {
                 float textures[4][4]={{0,0,0,1},{0,0,0,1},{0,0,0,1},{0,0,0,1}}, color[4];
                 int valid=1;
                 for(unsigned stage=0;stage<4;++stage) if(s_gpu.sample_mask&(1u<<stage)) {
-                    float su=(w1*uv[stage][0][0]+w2*uv[stage][1][0]+w0*uv[stage][2][0])/area;
-                    float sv=(w1*uv[stage][0][1]+w2*uv[stage][1][1]+w0*uv[stage][2][1])/area;
+                    float su=(w1*uv[stage][0][0]+w2*uv[stage][1][0]+w0*uv[stage][2][0])/divisor;
+                    float sv=(w1*uv[stage][0][1]+w2*uv[stage][1][1]+w0*uv[stage][2][1])/divisor;
                     uint32_t texel;
-                    if(!sample_texture_stage(texture_stage(stage),(uint32_t)(su>0?su:0),(uint32_t)(sv>0?sv:0),&texel)) {valid=0;break;}
+                    const Texture *tex = texture_stage(stage);
+                    int sampled = filters[stage].sampler.base
+                        ? sample_projective_filter(&filters[stage], w_gradient, divisor, su, sv, &texel)
+                        : signed_projective ? sample_projective_texture(tex, su, sv, &texel)
+                        : sample_texture_stage(tex, (uint32_t)(su > 0 ? su : 0),
+                                              (uint32_t)(sv > 0 ? sv : 0), &texel);
+                    if (!sampled) {valid=0;break;}
                     nv2a_rc_unpack(texel,textures[stage]);
                 }
                 if(valid) {
-                    nv2a_rc_run(&s_gpu.combiner,textures,diffuse,specular,color);
-                    put_pixel(mem,bpp,x,y,nv2a_rc_pack(color));
+                    if (double_modulate) nv2a_rc_double_modulate(textures[0], diffuse, color);
+                    else nv2a_rc_run(&s_gpu.combiner,textures,diffuse,specular,color);
+                    write_raster_fragment(mem, bpp, x, y, nv2a_rc_pack(color), alpha_test,
+                                          zeta_word, packed_depth);
                 }
                 continue;
             }
@@ -1132,16 +1413,19 @@ static void raster_triangle(const float a[2], const float b[2],
                  * no w to divide by -- which is exactly the case a full-screen
                  * pass is, and the only case that reaches here. */
                 uint32_t texel;
-                float su = (w1 * uv[0][0][0] + w2 * uv[0][1][0] + w0 * uv[0][2][0]) / area;
-                float sv = (w1 * uv[0][0][1] + w2 * uv[0][1][1] + w0 * uv[0][2][1]) / area;
-                if (su < 0.0f) su = 0.0f;
-                if (sv < 0.0f) sv = 0.0f;
-                if (sample_texture((uint32_t)su, (uint32_t)sv, &texel)) {
-                    put_pixel(mem, bpp, x, y, modulate_argb(texel, argb));
+                float su = (w1 * uv[0][0][0] + w2 * uv[0][1][0] + w0 * uv[0][2][0]) / divisor;
+                float sv = (w1 * uv[0][0][1] + w2 * uv[0][1][1] + w0 * uv[0][2][1]) / divisor;
+                int sampled = filters[0].sampler.base
+                    ? sample_projective_filter(&filters[0], w_gradient, divisor, su, sv, &texel)
+                    : signed_projective ? sample_projective_texture(&s_gpu.tex, su, sv, &texel)
+                    : sample_texture((uint32_t)(su > 0 ? su : 0), (uint32_t)(sv > 0 ? sv : 0), &texel);
+                if (sampled) {
+                    write_raster_fragment(mem, bpp, x, y, modulate_argb(texel, fragment_argb), alpha_test,
+                                          zeta_word, packed_depth);
                     continue;
                 }
             }
-            put_pixel(mem, bpp, x, y, argb);
+            write_raster_fragment(mem, bpp, x, y, fragment_argb, alpha_test, zeta_word, packed_depth);
         }
     }
     s_gpu.tris_drawn++;
@@ -1231,6 +1515,17 @@ static int run_vertex_program(uint32_t index, Nv2aVertexOutput *output)
     return nv2a_vp_run(&s_gpu.vertex_program, inputs, output);
 }
 
+static void texcoord_to_texel(unsigned stage, const float input[4], float out[2])
+{
+    const Texture *tex = texture_stage(stage);
+    out[0] = input[0];
+    out[1] = input[1];
+    if (tex_size_from_format(tex->color)) {
+        out[0] *= (float)tex->width;
+        out[1] *= (float)tex->height;
+    }
+}
+
 static int fetch_texcoord_stage(uint32_t index,unsigned stage,float out[2])
 {
     float t[4];
@@ -1239,13 +1534,7 @@ static int fetch_texcoord_stage(uint32_t index,unsigned stage,float out[2])
         if (!run_vertex_program(index, &output) || (output.mask[9+stage] & 12) != 12) return 0;
         memcpy(t, output.reg[9+stage], sizeof(t));
     } else if (!fetch_attr(stage?&s_gpu.attr[9+stage]:texcoord_attr(), index, t)) return 0;
-    out[0] = t[0];
-    out[1] = t[1];
-    const Texture *tex=texture_stage(stage);
-    if (tex_size_from_format(tex->color)) {
-        out[0] *= (float)tex->width;
-        out[1] *= (float)tex->height;
-    }
+    texcoord_to_texel(stage, t, out);
     return 1;
 }
 
@@ -1290,13 +1579,16 @@ static uint32_t vertex_color(uint32_t index)
  */
 #define OBJECT_SPACE_SPAN 8.0f
 
-static int fixed_position_ready(void)
+static int fixed_transform_available(void)
 {
     return s_gpu.transform_mode_known && (s_gpu.transform_mode & 3u) == 0 &&
            s_gpu.skin_mode == 0 && s_gpu.composite_written == 0xFFFFu &&
-           (s_gpu.viewport_written & 3u) == 3u &&
-           /* The software sampler is affine: don't claim perspective-correct
-            * texturing or homogeneous clipping for a general 3D projection. */
+           (s_gpu.viewport_written & 3u) == 3u;
+}
+
+static int fixed_position_ready(void)
+{
+    return fixed_transform_available() &&
            s_gpu.composite[12] == 0 && s_gpu.composite[13] == 0 &&
            s_gpu.composite[14] == 0 && s_gpu.composite[15] > 0;
 }
@@ -1390,14 +1682,150 @@ static void dump_surface_bmp(void);
  * a batch whose texcoords cannot be read is drawn untextured rather than not
  * at all, so a missing coordinate stream costs the colour and not the shape.
  */
-static void raster_indexed(uint32_t i0, uint32_t i1, uint32_t i2, uint32_t argb)
+static int projective_diffuse_enabled(void)
+{
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *option = getenv("RECOMP_NV2A_PROJECTIVE_DIFFUSE");
+        enabled = option && strcmp(option, "1") == 0;
+    }
+    return enabled && s_gpu.shade_mode == 0x1d01;
+}
+
+static void raster_clipped(const Nv2aClipVertex vertices[3], uint32_t argb,
+                           int smooth, int textured, uint8_t *zeta)
+{
+    Nv2aClipVertex clipped[NV2A_CLIPPED_TRIANGLE_MAX];
+    const float bounds[4] = {
+        (float)s_gpu.clip_x, (float)s_gpu.clip_x + s_gpu.clip_w,
+        (float)s_gpu.clip_y, (float)s_gpu.clip_y + s_gpu.clip_h
+    };
+    unsigned count = nv2a_clip_triangle(vertices, bounds, clipped);
+    for (unsigned i = 1; i + 1 < count; ++i) {
+        const Nv2aClipVertex *triangle[3] = {&clipped[0], &clipped[i], &clipped[i + 1]};
+        float screen[3][2], reciprocal_w[3], depth[3], texcoords[4][3][2], colors[3][4];
+        for (unsigned j = 0; j < 3; ++j) {
+            reciprocal_w[j] = 1.0f / triangle[j]->position[3];
+            depth[j] = triangle[j]->position[2] * reciprocal_w[j];
+            if (smooth) memcpy(colors[j], triangle[j]->diffuse, sizeof(colors[j]));
+            for (unsigned axis = 0; axis < 2; ++axis)
+                screen[j][axis] = truncf(triangle[j]->position[axis] * reciprocal_w[j] * 16) / 16;
+            if (textured)
+                for (unsigned stage = 0; stage < 4; ++stage)
+                    memcpy(texcoords[stage][j], triangle[j]->uv[stage], sizeof(texcoords[stage][j]));
+        }
+        raster_triangle(screen[0], screen[1], screen[2], argb,
+                        textured ? (const float (*)[3][2])texcoords : NULL, reciprocal_w, depth, zeta,
+                        smooth ? (const float (*)[4])colors : NULL);
+    }
+}
+
+static void raster_projective(const uint32_t indices[3], uint32_t argb,
+                              const float uv[4][3][2], uint8_t *zeta)
+{
+    Nv2aClipVertex vertices[3] = {0};
+    int smooth = projective_diffuse_enabled();
+    for (unsigned i = 0; i < 3; ++i) {
+        float input[4];
+        if (!fetch_attr(&s_gpu.attr[0], indices[i], input) ||
+            !nv2a_clip_position(&vertices[i], s_gpu.composite, s_gpu.viewport_offset, input))
+            return;
+        if (smooth) {
+            if (!fetch_attr(color_attr(), indices[i], vertices[i].diffuse))
+                nv2a_rc_unpack(0xffffffffu, vertices[i].diffuse);
+            for (unsigned channel = 0; channel < 4; ++channel)
+                vertices[i].diffuse[channel] = fminf(fmaxf(vertices[i].diffuse[channel], 0), 1);
+        }
+        if (uv)
+            for (unsigned stage = 0; stage < 4; ++stage)
+                memcpy(vertices[i].uv[stage], uv[stage][i], sizeof(vertices[i].uv[stage]));
+    }
+    raster_clipped(vertices, argb, smooth, uv != NULL, zeta);
+}
+
+static uint64_t s_program_projective_tris, s_program_projective_rejected;
+
+typedef struct ProgramVertexSlot {
+    uint32_t generation, index;
+    int valid;
+    Nv2aClipVertex vertex;
+} ProgramVertexSlot;
+
+static ProgramVertexSlot s_program_vertices[NV_MAX_INDICES];
+static uint32_t s_program_generation;
+static uint64_t s_program_cache_hits, s_program_cache_misses;
+
+static int prepare_program_vertex(uint32_t index, unsigned mask, Nv2aClipVertex *vertex)
+{
+    Nv2aVertexOutput output;
+    if (!run_vertex_program(index, &output) || output.mask[0] != 15 ||
+        !nv2a_clip_program_output(vertex, output.reg[0])) return 0;
+
+    if (output.mask[3] == 15) {
+        for (unsigned channel = 0; channel < 4; ++channel)
+            vertex->diffuse[channel] = fminf(fmaxf(output.reg[3][channel], 0), 1);
+    } else {
+        nv2a_rc_unpack(0xffffffffu, vertex->diffuse);
+    }
+    for (unsigned stage = 0; stage < 4; ++stage) {
+        if (!(mask & (1u << stage))) continue;
+        const float *texcoord = output.reg[9 + stage];
+        unsigned written = output.mask[9 + stage];
+        if ((written & 12) != 12 || ((written & 1) && texcoord[3] != 1) ||
+            !isfinite(texcoord[0]) || !isfinite(texcoord[1])) return 0;
+        texcoord_to_texel(stage, texcoord, vertex->uv[stage]);
+    }
+    return 1;
+}
+
+static int fetch_program_vertex(uint32_t index, unsigned mask, Nv2aClipVertex *vertex)
+{
+    if (!render_cache_enabled()) return prepare_program_vertex(index, mask, vertex);
+    ProgramVertexSlot *slot = &s_program_vertices[index & (NV_MAX_INDICES - 1)];
+    if (slot->generation == s_program_generation && slot->index == index) {
+        ++s_program_cache_hits;
+    } else {
+        ++s_program_cache_misses;
+        slot->generation = s_program_generation;
+        slot->index = index;
+        memset(&slot->vertex, 0, sizeof(slot->vertex));
+        slot->valid = prepare_program_vertex(index, mask, &slot->vertex);
+    }
+    if (!slot->valid) return 0;
+    *vertex = slot->vertex;
+    return 1;
+}
+
+static void raster_program_projective(const uint32_t indices[3], uint8_t *zeta)
+{
+    Nv2aClipVertex vertices[3] = {0};
+    int smooth = projective_diffuse_enabled();
+    unsigned mask = s_gpu.combiner_ready ? s_gpu.sample_mask : s_gpu.tex.valid ? 1u : 0u;
+    for (unsigned i = 0; i < 3; ++i) {
+        if (!fetch_program_vertex(indices[i], mask, &vertices[i])) {
+            ++s_program_projective_rejected;
+            return;
+        }
+    }
+    ++s_program_projective_tris;
+    raster_clipped(vertices, nv2a_rc_pack(vertices[0].diffuse), smooth,
+                   mask != 0 || s_gpu.combiner_ready, zeta);
+}
+
+static void raster_indexed(uint32_t i0, uint32_t i1, uint32_t i2, uint32_t argb,
+                           int projective, uint8_t *zeta)
 {
     float p[3][4], uv[4][3][2]={0};
+    if (projective == 2) {
+        const uint32_t indices[3] = {i0, i1, i2};
+        raster_program_projective(indices, zeta);
+        return;
+    }
     int textured;
 
-    if (!fetch_position(i0, p[0])
+    if (!projective && (!fetch_position(i0, p[0])
      || !fetch_position(i1, p[1])
-     || !fetch_position(i2, p[2]))
+     || !fetch_position(i2, p[2])))
         return;
 
     if (s_gpu.batches_normalized) {
@@ -1421,8 +1849,13 @@ static void raster_indexed(uint32_t i0, uint32_t i1, uint32_t i2, uint32_t argb)
             && fetch_texcoord(i1, uv[0][1])
             && fetch_texcoord(i2, uv[0][2]);
 
-    raster_triangle(p[0], p[1], p[2], argb,
-                    textured ? (const float (*)[3][2])uv : NULL);
+    const float (*coordinates)[3][2] = textured ? (const float (*)[3][2])uv : NULL;
+    if (projective) {
+        const uint32_t indices[3] = {i0, i1, i2};
+        raster_projective(indices, argb, coordinates, zeta);
+    } else {
+        raster_triangle(p[0], p[1], p[2], argb, coordinates, NULL, NULL, NULL, NULL);
+    }
 }
 
 static void raster_batch(void)
@@ -1430,6 +1863,14 @@ static void raster_batch(void)
     uint32_t i;
     uint32_t before = s_gpu.tris_drawn;
     int normalized;
+    static int program_opt_in = -1;
+    if (program_opt_in < 0) {
+        const char *option = getenv("RECOMP_NV2A_PROGRAM_PROJECTIVE");
+        program_opt_in = option && strcmp(option, "1") == 0;
+    }
+    int projective = projective_enabled() && fixed_transform_available() &&
+                     !fixed_position_ready();
+    uint8_t *zeta = NULL;
 
     if (s_gpu.idx_count < 3)
         return;
@@ -1442,7 +1883,7 @@ static void raster_batch(void)
     }
     if(s_gpu.combiner_ready) for(unsigned stage=0;stage<4;++stage)
         if(((s_gpu.combiner.shader>>(stage*5))&31)==1 && texture_stage(stage)->valid) s_gpu.sample_mask|=1u<<stage;
-    normalized = !programmable_position() && !fixed_position_ready() && batch_is_normalized_viewport();
+    normalized = !projective && !programmable_position() && !fixed_position_ready() && batch_is_normalized_viewport();
     if (programmable_position()) {
         Nv2aVertexOutput output;
         if (!run_vertex_program(s_gpu.idx[0], &output)) {
@@ -1450,6 +1891,20 @@ static void raster_batch(void)
             if (shown++ < 4) fprintf(stderr, "[VSH] unsupported/incomplete program at %u; batch skipped\n", s_gpu.vertex_program.start);
             s_gpu.batches_untransformed++;
             return;
+        }
+        if (program_opt_in && s_gpu.depth_enabled && output.mask[0] == 15) {
+            zeta = zeta_surface(s_gpu.clip_x + s_gpu.clip_w, s_gpu.clip_y + s_gpu.clip_h);
+            if (!zeta) return;
+            projective = 2;
+            if (render_cache_enabled() && ++s_program_generation == 0) {
+                memset(s_program_vertices, 0, sizeof(s_program_vertices));
+                s_program_generation = 1;
+            }
+        }
+    } else if (projective) {
+        if (s_gpu.depth_enabled) {
+            zeta = zeta_surface(s_gpu.clip_x + s_gpu.clip_w, s_gpu.clip_y + s_gpu.clip_h);
+            if (!zeta) return;
         }
     } else if (!fixed_position_ready() && !normalized && !batch_is_screen_space()) {
         s_gpu.batches_untransformed++;
@@ -1479,7 +1934,7 @@ static void raster_batch(void)
         if (!nv2a_primitive_triangle(s_gpu.prim, s_gpu.idx_count, i, t))
             break;
         raster_indexed(s_gpu.idx[t[0]], s_gpu.idx[t[1]], s_gpu.idx[t[2]],
-                       vertex_color(s_gpu.idx[t[0]]));
+                       projective == 2 ? 0 : vertex_color(s_gpu.idx[t[0]]), projective, zeta);
     }
 
     if (s_gpu.tris_drawn && (s_gpu.tris_drawn % 500) == 0)
@@ -1744,7 +2199,15 @@ static void draw_immediate(void)
      * also why 0 is a legal offset for position. */
     s_gpu.attr[0].type = 2; s_gpu.attr[0].size = 4;   /* position float4  */
     s_gpu.attr[0].offset = 0;
-    s_gpu.attr[3].type = 0; s_gpu.attr[3].size = 4;   /* diffuse D3DCOLOR */
+    /* SET_VERTEX_DATA4UB supplies RGBA in byte order. This is distinct
+     * from the D3DCOLOR layout used by vertex arrays. */
+    static int immediate_rgba = -1;
+    if (immediate_rgba < 0) {
+        const char *option = getenv("RECOMP_NV2A_IMMEDIATE_RGBA");
+        immediate_rgba = option && strcmp(option, "1") == 0;
+    }
+    s_gpu.attr[3].type = immediate_rgba ? 4 : 0;
+    s_gpu.attr[3].size = 4;
     s_gpu.attr[3].offset = 16;
     s_gpu.attr[9].type = 2; s_gpu.attr[9].size = 2;   /* texcoord0 float2 */
     s_gpu.attr[9].offset = 20;
@@ -1837,6 +2300,11 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
 {
     static uint32_t semaphore_handle, semaphore_offset;
     static int inited;
+    static int trace_vertex_shader = -1, verbose_methods;
+    if (trace_vertex_shader < 0) {
+        trace_vertex_shader = getenv("RECOMP_VSH_TRACE") != NULL;
+        verbose_methods = getenv("RECOMP_PB_EXEC_VERBOSE") != NULL;
+    }
     int vertex_upload_handled = subch == 0
         && nv2a_vp_upload(&s_gpu.vertex_program, method, param);
     if(subch==0 && nv2a_rc_upload(&s_gpu.combiner,method,param)) return;
@@ -1870,7 +2338,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
      * different programs into one impossible program. Keep this deliberately
      * narrow trace available for title bring-up so upload order, load/start
      * boundaries and execution mode survive in the log. */
-    if (getenv("RECOMP_VSH_TRACE")
+    if (trace_vertex_shader
             && ((method >= 0x0B00u && method < 0x0C00u)
              || (method >= 0x0A20u && method < 0x0A30u)
              || (method >= 0x0AF0u && method < 0x0B00u)
@@ -1895,7 +2363,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
     /* Bring-up: the first parameters each surface method carries. A wrong
      * pitch or clip is indistinguishable from a method never arriving unless
      * the values are visible. */
-    if (getenv("RECOMP_PB_EXEC_VERBOSE")) {
+    if (verbose_methods) {
         static int shown[8];
         int slot = -1;
         switch (method) {
@@ -1992,8 +2460,28 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         s_gpu.format = param;
         break;
     case NV097_SET_SURFACE_PITCH:
-        s_gpu.pitch = param & 0xFFFF;      /* colour pitch; zeta is the top half */
+        s_gpu.pitch = param & 0xFFFF;
+        s_gpu.zeta_pitch = param >> 16;
         break;
+    case 0x0198: s_gpu.zeta_handle = param; return;
+    case 0x0214: s_gpu.zeta_offset = param; return;
+    case 0x0300: s_gpu.alpha_enabled = param != 0; return;
+    case 0x033C: s_gpu.alpha_func = param; return;
+    case 0x0340: s_gpu.alpha_ref = param & 0xffu; return;
+    case 0x037C: s_gpu.shade_mode = param; return;
+    case 0x030C: s_gpu.depth_enabled = param != 0; return;
+    case 0x0354: s_gpu.depth_func = param; return;
+    case 0x035C: s_gpu.depth_write = param != 0; return;
+    case 0x0394:
+        memcpy(&s_gpu.depth_min, &param, sizeof(param));
+        s_gpu.depth_range_written |= 1;
+        return;
+    case 0x0398:
+        memcpy(&s_gpu.depth_max, &param, sizeof(param));
+        s_gpu.depth_range_written |= 2;
+        return;
+    case 0x1D78: s_gpu.depth_clamp = (param & 0xf0u) == 0x10u; return;
+    case 0x1D8C: s_gpu.clear_zeta = param; return;
     case NV097_SET_SURFACE_COLOR_OFFSET:
         s_gpu.color_offset = param;
         break;
@@ -2010,6 +2498,33 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         s_gpu.clear_y1 = param >> 16;
         s_gpu.clear_rect_valid |= 2u;
         break;
+    case NV097_SET_COLOR_MASK: {
+        static int honor_mask = -1;
+        if (honor_mask < 0) {
+            const char *option = getenv("RECOMP_NV2A_COLOR_MASK");
+            honor_mask = option && strcmp(option, "1") == 0;
+        }
+        if (honor_mask) s_gpu.color_write_disabled = ~nv2a_color_write_mask(param);
+        else note_unhandled(method, param);
+        return;
+    }
+    case NV097_SET_BLEND_COLOR: {
+        static int allow_constant_alpha = -1;
+        if (allow_constant_alpha < 0) {
+            const char *option = getenv("RECOMP_NV2A_CONSTANT_ALPHA_BLEND");
+            allow_constant_alpha = option && strcmp(option, "1") == 0;
+        }
+        if (allow_constant_alpha) {
+            s_gpu.blend_color = param;
+            s_gpu.blend_constant_alpha = 1;
+        } else note_unhandled(method, param);
+        return;
+    }
+    case NV097_SET_BLEND_EQUATION:
+        s_gpu.blend_equation = param;
+        if (!s_gpu.blend_constant_alpha || param != NV097_BLEND_FUNC_ADD)
+            note_unhandled(method, param);
+        return;
     case NV097_SET_BLEND_ENABLE:
         s_gpu.blend_enable = param != 0;
         break;
@@ -2349,6 +2864,28 @@ static void peek_chain(void)
 
 void nv2a_pb_exec_report(void)
 {
+    if (render_cache_enabled())
+        fprintf(stderr, "[RENDER-CACHE] flips=%u vertex=%llu/%llu bc1=%llu/%llu\n",
+                s_gpu.flips, (unsigned long long)s_program_cache_hits,
+                (unsigned long long)s_program_cache_misses,
+                (unsigned long long)s_bc1_cache.hits, (unsigned long long)s_bc1_cache.misses);
+    if (s_program_projective_tris || s_program_projective_rejected)
+        fprintf(stderr, "[PROGRAM-PROJECTIVE] triangles=%llu rejected=%llu\n",
+                (unsigned long long)s_program_projective_tris,
+                (unsigned long long)s_program_projective_rejected);
+    if (s_smooth_fragments)
+        fprintf(stderr, "[PROJECTIVE-DIFFUSE] fragments=%llu\n",
+                (unsigned long long)s_smooth_fragments);
+    if (s_projective_alpha_discards)
+        fprintf(stderr, "[PROJECTIVE-ALPHA] discards=%llu\n",
+                (unsigned long long)s_projective_alpha_discards);
+    if (s_filtered_samples)
+        fprintf(stderr, "[BC1-FILTER] samples=%llu minified=%llu\n",
+                (unsigned long long)s_filtered_samples, (unsigned long long)s_filtered_mips);
+    if (projective_enabled())
+        fprintf(stderr, "[ZETA] clears=%u pass=%llu reject=%llu writes=%llu\n",
+                s_gpu.zeta_clears, (unsigned long long)s_gpu.zeta_passed,
+                (unsigned long long)s_gpu.zeta_rejected, (unsigned long long)s_gpu.zeta_written);
     peek_addresses();
     peek_chain();
     if (getenv("RECOMP_FIND_NAN")) {

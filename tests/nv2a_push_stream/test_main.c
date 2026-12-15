@@ -108,6 +108,12 @@ int main(void)
     CHECK(!nv2a_dma_release_address(descriptor, 32, 0x4000000, &address));
     CHECK(!nv2a_dma_release_address(descriptor, 1, 0x4000000, &address));
     CHECK(!nv2a_dma_release_address(descriptor, 0, 0x1680003, &address));
+    CHECK(nv2a_dma_direct_span(descriptor, 4, 29, 0x1680021, &address)
+          && address == 0x1680004);
+    CHECK(!nv2a_dma_direct_span(descriptor, 4, 30, 0x4000000, &address));
+    CHECK(!nv2a_dma_direct_span(descriptor, 4, 29, 0x1680020, &address));
+    CHECK(!nv2a_dma_direct_span(descriptor, 4, UINT64_MAX, 0x4000000, &address));
+    CHECK(!nv2a_dma_direct_span(descriptor, 4, 0, 0x4000000, &address));
     descriptor[0] = 0x2b002;
     CHECK(!nv2a_dma_release_address(descriptor, 0, 0x4000000, &address));
     descriptor[0] = 0x1b03d;

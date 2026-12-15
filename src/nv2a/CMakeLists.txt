@@ -31,5 +31,6 @@ endif()
 
 target_link_libraries(xbox_nv2a PRIVATE platform)
 if(WIN32)
-    target_link_libraries(xbox_nv2a PRIVATE kernel32)
+    target_sources(xbox_nv2a PRIVATE nv2a_pgraph_d3d11_projective.c)
+    target_link_libraries(xbox_nv2a PRIVATE kernel32 d3d11 d3dcompiler dxguid)
 endif()

@@ -97,6 +97,7 @@ void mcpx_apu_set_dsp_memory(MCPXAPUState *d, uint8_t *base, size_t size)
 {
     if (!d) return;
     qemu_mutex_lock(&d->lock);
+    ++d->gp_mapping_epoch;
     d->dsp_memory = base;
     d->dsp_memory_size = base ? size : 0;
     if (d->gp.dsp) d->gp.dsp->bootstrap_loaded = false;
@@ -155,6 +156,7 @@ void mcpx_apu_write(void *opaque, hwaddr addr, uint64_t val,
         /* Serialize GP mapping register writes with reset and frame work.
          * Guest RAM scatter-gather entries have a separate lifetime. */
         qemu_mutex_lock(&d->lock);
+        ++d->gp_mapping_epoch;
         qatomic_set(&d->regs[addr], (uint32_t)val);
         qemu_mutex_unlock(&d->lock);
         break;
@@ -572,6 +574,7 @@ static void mcpx_apu_resume(MCPXAPUState *d)
 
 static void mcpx_apu_reset_locked(MCPXAPUState *d)
 {
+    ++d->gp_mapping_epoch;
     memset(d->regs, 0, sizeof(d->regs));
     mcpx_apu_vp_reset(d);
 

@@ -68,6 +68,7 @@ bool mcpx_apu_dsp_bootstrap(MCPXAPUState *d, bool gp)
     if (!d) return false;
     DSPState *dsp = gp ? d->gp.dsp : d->ep.dsp;
     if (!dsp) return false;
+    if (gp) ++d->gp_mapping_epoch;
     dsp->bootstrap_loaded = false;
     uint8_t *image = malloc(0x800 * 4);
     if (!image) return false;
@@ -112,8 +113,10 @@ bool mcpx_apu_dsp_mmio(MCPXAPUState *d, bool gp, uint32_t offset,
         uint32_t *reset = gp ? &d->gp.regs[offset] : &d->ep.regs[offset];
         uint32_t old = *reset;
         *reset = *value; /* requested control, not an execution result */
-        if ((*value & 3) != 3) dsp->bootstrap_loaded = false;
-        else if ((old & 3) != 3) {
+        if ((*value & 3) != 3) {
+            if (gp) ++d->gp_mapping_epoch;
+            dsp->bootstrap_loaded = false;
+        } else if ((old & 3) != 3) {
             bool loaded = mcpx_apu_dsp_bootstrap(d, gp);
             fprintf(stderr, "[APU-DSP] %s bootstrap %s; instruction execution"
                             " and reset semantics remain UNIMPLEMENTED\n",

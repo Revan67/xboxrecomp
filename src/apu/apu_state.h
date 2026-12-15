@@ -486,6 +486,7 @@ struct MCPXAPUState {
 
     int ep_frame_div;
     unsigned gp_bootstrap_loads;
+    uint64_t gp_mapping_epoch; /* Protected by the APU device lock. */
     int sleep_acc_us;
     int frame_count;
     int64_t frame_count_time_ms;

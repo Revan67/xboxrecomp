@@ -492,6 +492,11 @@ def _make_condition(jcc, flag_setter, flag_ops):
     Generate a C condition expression for a jcc based on what set the flags.
     Returns (cond_expr, description) or None.
     """
+    if flag_setter == "__zf_snapshot":
+        if jcc in ("je", "jz", "jne", "jnz"):
+            return ("_zf" if jcc in ("je", "jz") else "!_zf"), COND_MAP[jcc][2]
+        return None
+
     cond_info = COND_MAP.get(jcc)
     if not cond_info:
         return None
@@ -3512,7 +3517,7 @@ class Lifter:
         return [f"/* FPU: {m} {insn.op_str} */"]
 
 
-def lift_basic_block(lifter, bb, flag_state=None):
+def lift_basic_block(lifter, bb, flag_state=None, *, capture_join_zf=False):
     """
     Lift a basic block to C statements.
     Tracks flags to generate proper conditions for jcc/setcc/cmovcc.
@@ -3553,6 +3558,8 @@ def lift_basic_block(lifter, bb, flag_state=None):
             if flag_insn.mnemonic in ("cmp", "test") and len(flag_insn.operands) >= 2:
                 stmts.extend(lifter._snapshot_flags(
                     flag_insn, flag_insn.operands, flag_insn.mnemonic))
+            if capture_join_zf and flag_insn.mnemonic == "cmp":
+                stmts.append("_zf = (_fa == _fb);")
             stmts.append(stmt)
             last_flag_setter = flag_insn.mnemonic
             last_flag_ops = list(flag_insn.operands)
@@ -3645,6 +3652,11 @@ def lift_basic_block(lifter, bb, flag_state=None):
         else:
             results = lifter.lift_instruction(insns[i])
         stmts.extend(results)
+        if capture_join_zf and len(curr.operands) == 2:
+            if curr.mnemonic == "cmp":
+                stmts.append("_zf = (_fa == _fb);")
+            elif curr.mnemonic == "sub":
+                stmts.append("_zf = (_fa == 0);")
 
         # Track flag-setting instructions
         if curr.mnemonic in FLAG_SETTERS:

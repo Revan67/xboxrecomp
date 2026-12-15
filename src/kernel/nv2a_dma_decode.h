@@ -27,20 +27,27 @@ static int nv2a_dma_instance(const uint32_t *ramin, size_t bytes,
     return 0;
 }
 
-static int nv2a_dma_release_address(const uint32_t descriptor[3],
-                                  uint32_t offset, uint32_t memory_bytes,
-                                  uint32_t *physical)
+static int nv2a_dma_direct_span(const uint32_t descriptor[3], uint32_t offset,
+                               uint64_t bytes, uint32_t memory_bytes,
+                               uint32_t *physical)
 {
     uint32_t flags = descriptor[0], limit = descriptor[1];
     uint32_t target = (flags >> 16) & 3u;
     uint32_t base = (descriptor[2] & 0xFFFFF000u) | (flags >> 20);
     uint64_t address = (uint64_t)base + offset;
-    /* Require the direct page entry and the full aligned dword. DMA's limit
-     * is inclusive. Unsupported DMA classes/targets never write guest RAM. */
-    if ((flags & 0xFFFu) != 0x3Du || !(flags & 0x2000u) || target == 1
-            || (uint64_t)offset + 3 > limit || (address & 3u)
-            || address + 4 > memory_bytes) return 0;
+    if ((flags & 0xFFFu) != 0x3Du || !(flags & 0x2000u) || target == 1 ||
+        (address & 3u) || offset > limit || address >= memory_bytes ||
+        !bytes || bytes > (uint64_t)limit - offset + 1 ||
+        bytes > memory_bytes - address)
+        return 0;
     *physical = (uint32_t)address;
     return 1;
+}
+
+static int nv2a_dma_release_address(const uint32_t descriptor[3],
+                                    uint32_t offset, uint32_t memory_bytes,
+                                    uint32_t *physical)
+{
+    return nv2a_dma_direct_span(descriptor, offset, 4, memory_bytes, physical);
 }
 #endif

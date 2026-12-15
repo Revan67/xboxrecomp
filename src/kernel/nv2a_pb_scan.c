@@ -158,7 +158,9 @@ static void stream_method(void *context, uint32_t subch, uint32_t method,
 {
     Nv2aPushStream *stream = (Nv2aPushStream *)context;
     note(subch, method);
-    if (getenv("RECOMP_PB_METHOD_TRACE"))
+    static int trace_methods = -1;
+    if (trace_methods < 0) trace_methods = getenv("RECOMP_PB_METHOD_TRACE") != NULL;
+    if (trace_methods)
         fprintf(stderr, "[PBTRACE] va=0x%08X subch=%u method=0x%04X param=0x%08X\n",
                 XBOX_CONTIG_BASE + stream->get, subch, method, param);
     if (s_exec_enabled) nv2a_pb_exec_method(subch, method, param);

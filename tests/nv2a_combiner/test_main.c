@@ -80,5 +80,21 @@ int main(void)
         nv2a_rc_run(&p,empty,d,spec,out);CHECK(packed==nv2a_rc_pack(out));
     }
     uint32_t unused;CHECK(!nv2a_rc_flat_color(&p,4,d,spec,&unused));
+    p=base();p.shader=1;
+    p.rgb_in[0]=inputs(8,4,0,0);p.alpha_in[0]=inputs(0x18,0x14,0,0);
+    p.rgb_out[0]=p.alpha_out[0]=0x00010c00;
+    p.final[0]=inputs(0,0,0,12);p.final[1]=inputs(0,0,0x1c,0x80);
+    CHECK(nv2a_rc_valid(&p) && nv2a_rc_is_double_modulate(&p));
+    const float edge[]={-INFINITY,-1,-0.0f,0,.125f,.5f,1,2,INFINITY,NAN};
+    for(unsigned i=0;i<sizeof(edge)/sizeof(edge[0]);++i)
+        for(unsigned j=0;j<sizeof(edge)/sizeof(edge[0]);++j) {
+            float fast[4];
+            for(unsigned c=0;c<4;++c) {t[0][c]=edge[i];d[c]=edge[j];}
+            nv2a_rc_run(&p,t,d,spec,out);
+            nv2a_rc_double_modulate(t[0],d,fast);
+            CHECK(memcmp(out,fast,sizeof(fast))==0);
+        }
+    p.rgb_out[0]^=0x10000;
+    CHECK(!nv2a_rc_is_double_modulate(&p));
     printf("%u combiner checks; %u failures\n",checks,failures);return failures?1:0;
 }

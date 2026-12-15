@@ -657,7 +657,13 @@ static void bootstrap_tests(MCPXAPUState *d)
 {
     uint8_t *bank = calloc(1, 0x5000); CHECK(bank != NULL);
     CHECK(!mcpx_apu_dsp_bootstrap(NULL, true));
+    uint64_t epoch = d->gp_mapping_epoch;
     mcpx_apu_set_dsp_memory(d, bank, 0x5000);
+    CHECK(d->gp_mapping_epoch == ++epoch);
+    mcpx_apu_mmio_write(d, NV_PAPU_GPSADDR, 0x100, 4);
+    CHECK(d->gp_mapping_epoch == ++epoch);
+    mcpx_apu_mmio_write(d, NV_PAPU_GPSMAXSGE, 1, 4);
+    CHECK(d->gp_mapping_epoch == ++epoch);
     put(bank, 0x100, 0x2000); put(bank, 0x108, 0x1000);
     put(bank, 0x200, 0x3000); put(bank, 0x208, 0x4000);
     for (unsigned i = 0; i < 1024; ++i) {
@@ -666,7 +672,7 @@ static void bootstrap_tests(MCPXAPUState *d)
         put(bank, 0x3000 + i * 4, 0xc7000000 | (0x789000 + i));
         put(bank, 0x4000 + i * 4, 0xd8000000 | (0xabc000 + i));
     }
-    d->regs[NV_PAPU_GPSADDR] = 0x100; d->regs[NV_PAPU_GPSMAXSGE] = 1;
+
     d->regs[NV_PAPU_EPSADDR] = 0x200; d->regs[NV_PAPU_EPSMAXSGE] = 1;
     for (unsigned gp = 0; gp < 2; ++gp) {
         DSPState *dsp = gp ? d->gp.dsp : d->ep.dsp;
@@ -675,8 +681,12 @@ static void bootstrap_tests(MCPXAPUState *d)
         dsp->core.pram[0x800] = 0xfedcba;
         mcpx_apu_mmio_write(d, base + 0xfffc, 1, 4);
         CHECK(!dsp->bootstrap_loaded);
+        if (gp) ++epoch;
+        CHECK(d->gp_mapping_epoch == epoch);
         mcpx_apu_mmio_write(d, base + 0xfffc, 3, 4);
         CHECK(dsp->bootstrap_loaded);
+        if (gp) ++epoch;
+        CHECK(d->gp_mapping_epoch == epoch);
         for (unsigned i = 0; i < 0x800; ++i) {
             unsigned first = gp ? 0x123000 : 0x789000;
             unsigned second = gp ? 0x456000 : 0xabc000;
@@ -687,6 +697,7 @@ static void bootstrap_tests(MCPXAPUState *d)
         dsp->core.pram[0] = 0x112233;
         mcpx_apu_mmio_write(d, base + 0xfffc, 3, 4);
         CHECK(dsp->core.pram[0] == 0x112233); /* no repeated release edge */
+        CHECK(d->gp_mapping_epoch == epoch);
         CHECK(dsp->core.cycle_count == 0);
     }
     d->gp.dsp->core.pram[0] = 0x112233;

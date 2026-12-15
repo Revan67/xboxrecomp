@@ -11,6 +11,8 @@ typedef struct DspDmaTimeline {
     unsigned phase; /* 0 idle, 1 descriptor fetch, 2 payload */
     uint64_t ticks;
     uint32_t node, words[7], count;
+    bool (*extra_transfer)(McpxDspDmaProbe *, uint32_t, const uint32_t[7], bool);
+    bool extra;
 } DspDmaTimeline;
 
 static inline bool dsp_dma_timeline_fail(McpxDspDmaProbe *p, DspDmaTimeline *t)
@@ -38,10 +40,12 @@ static inline bool dsp_dma_timeline_tick(DspDmaTimeline *t, McpxDspDmaProbe *p,
         for (unsigned i=0;i<7;++i)
             if (!dsp_exec_read(p->vm,a.space,a.word+i,&t->words[i]))
                 return dsp_dma_timeline_fail(p,t);
-        if (!mcpx_dsp_dma_descriptor_experiments(p->gp,t->words,&d,
-                p->effects_msb,p->experimental_bit9,p->experimental_gp_59d2))
+        t->extra = !mcpx_dsp_dma_descriptor_experiments(p->gp,t->words,&d,
+                p->effects_msb,p->experimental_bit9,p->experimental_gp_59d2);
+        if (t->extra && (!t->extra_transfer ||
+                         !t->extra_transfer(p, t->node, t->words, false)))
             return dsp_dma_timeline_fail(p,t);
-        t->count = d.count; t->ticks -= 7; t->phase = 2;
+        t->count = t->extra ? t->words[2] : d.count; t->ticks -= 7; t->phase = 2;
     }
     if (t->phase == 2 && t->ticks >= t->count) {
         McpxDspDmaAddress a;
@@ -52,6 +56,15 @@ static inline bool dsp_dma_timeline_tick(DspDmaTimeline *t, McpxDspDmaProbe *p,
                 return dsp_dma_timeline_fail(p,t);
         }
         t->phase = 0; t->ticks = 0;
+        if (t->extra) {
+            if (!t->extra_transfer(p, t->node, t->words, true))
+                return dsp_dma_timeline_fail(p,t);
+            ++p->serviced;
+            p->next = t->words[0];
+            p->running = false;
+            p->status |= 0x80;
+            return true;
+        }
         return mcpx_dsp_dma_probe_service(p);
     }
     return true;

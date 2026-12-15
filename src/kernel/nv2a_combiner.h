@@ -103,17 +103,22 @@ static inline void nv2a_rc_half(const float r[16][4],uint32_t in,uint32_t out,in
 {
     unsigned flags=out>>12;
     float ab[3]={0},cd[3]={0}; unsigned count=alpha?1:3;
+    const unsigned ab_dest = (out >> 4) & 15, cd_dest = out & 15, sum_dest = (out >> 8) & 15;
     for(unsigned j=0;j<count;++j) {
-        ab[j]=nv2a_rc_input(r,in>>24,j,alpha)*nv2a_rc_input(r,(in>>16)&255,j,alpha);
-        cd[j]=nv2a_rc_input(r,(in>>8)&255,j,alpha)*nv2a_rc_input(r,in&255,j,alpha);
+        if (ab_dest || sum_dest)
+            ab[j]=nv2a_rc_input(r,in>>24,j,alpha)*nv2a_rc_input(r,(in>>16)&255,j,alpha);
+        if (cd_dest || sum_dest)
+            cd[j]=nv2a_rc_input(r,(in>>8)&255,j,alpha)*nv2a_rc_input(r,in&255,j,alpha);
     }
     if(!alpha && (flags&2)) ab[0]=ab[1]=ab[2]=ab[0]+ab[1]+ab[2];
     if(!alpha && (flags&1)) cd[0]=cd[1]=cd[2]=cd[0]+cd[1]+cd[2];
-    int mux=(control&0x100)?r[12][3]>=.5f:((unsigned)(nv2a_rc_clamp(r[12][3],0,1)*255)&1)!=0;
+    int mux = 0;
+    if (sum_dest && (flags & 4))
+        mux=(control&0x100)?r[12][3]>=.5f:((unsigned)(nv2a_rc_clamp(r[12][3],0,1)*255)&1)!=0;
     for(unsigned j=0;j<count;++j) {
-        values[0][j]=nv2a_rc_map(ab[j],flags);
-        values[1][j]=nv2a_rc_map(cd[j],flags);
-        values[2][j]=nv2a_rc_map((flags&4)?(mux?cd[j]:ab[j]):ab[j]+cd[j],flags);
+        if (ab_dest) values[0][j]=nv2a_rc_map(ab[j],flags);
+        if (cd_dest) values[1][j]=nv2a_rc_map(cd[j],flags);
+        if (sum_dest) values[2][j]=nv2a_rc_map((flags&4)?(mux?cd[j]:ab[j]):ab[j]+cd[j],flags);
     }
 }
 static inline void nv2a_rc_store(float r[16][4],uint32_t out,int alpha,const float values[3][3])
@@ -156,6 +161,28 @@ static inline void nv2a_rc_run(const Nv2aCombiner *p,const float textures[4][4],
     }
     result[3]=nv2a_rc_input(r,(p->final[1]>>8)&255,0,1);
 }
+/* One stage writes saturated 2*T0*diffuse to R0 for both RGB and alpha.
+ * The final combiner copies R0. Match the complete active program so the
+ * specialization is independent of draw identity and texture contents. */
+static inline int nv2a_rc_is_double_modulate(const Nv2aCombiner *p)
+{
+    return p->configured && p->control == 1 && p->shader == 1
+        && p->rgb_in[0] == 0x08040000u && p->alpha_in[0] == 0x18140000u
+        && p->rgb_out[0] == 0x00010c00u && p->alpha_out[0] == 0x00010c00u
+        && p->final[0] == 0x0000000cu && p->final[1] == 0x00001c80u;
+}
+
+static inline void nv2a_rc_double_modulate(const float texture[4],
+                                           const float diffuse[4], float result[4])
+{
+    for (unsigned i = 0; i < 4; ++i) {
+        const float t = texture[i] > 0 ? texture[i] : 0;
+        const float d = diffuse[i] > 0 ? diffuse[i] : 0;
+        const float scaled = (t * d) * 2;
+        result[i] = scaled > 0 ? nv2a_rc_clamp(scaled, 0, 1) : 0;
+    }
+}
+
 /* With flat colors and no sampled textures, every fragment has identical
  * inputs. Evaluate once per triangle without changing the combiner program. */
 static inline int nv2a_rc_flat_color(const Nv2aCombiner *p,unsigned sample_mask,const float diffuse[4],const float specular[4],uint32_t *packed)

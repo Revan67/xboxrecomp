@@ -40,6 +40,11 @@ def _merge_flag_states(states):
     first = states[0]
     if all(state == first for state in states[1:]):
         return first
+    # CMP snapshots its operands, and SUB snapshots its result.
+    # Both can publish a common ZF without conflating their other flags.
+    kinds = {kind for kind, _ in states}
+    if len(kinds) > 1 and kinds <= {"cmp", "sub", "__zf_snapshot"}:
+        return ("__zf_snapshot", [])
     if first[0] in ("cmp", "test") and len(first[1]) == 2:
         width = _operand_width(first[1][0]) or _operand_width(first[1][1])
         for kind, ops in states[1:]:
@@ -1241,7 +1246,7 @@ class FunctionTranslator:
                                             bb.start == start)
 
             stmts, out_state[bb.start] = lift_basic_block(
-                self.lifter, bb, flag_state=incoming)
+                self.lifter, bb, flag_state=incoming, capture_join_zf=True)
             for stmt in stmts:
                 lines.append(f"    {stmt}")
 
@@ -1305,6 +1310,13 @@ class FunctionTranslator:
         lines.append(f"}}")
         lines.append(f"")
 
+        # Discard the extra snapshots when no mixed join consumes them.
+        zf_assignment = "    _zf = "
+        if any("_zf" in line and not line.startswith(zf_assignment) for line in lines):
+            flag_decl = lines.index("    int _flags = 0; /* fallback flag var */")
+            lines.insert(flag_decl + 1, "    int _zf = 0;")
+        else:
+            lines = [line for line in lines if not line.startswith(zf_assignment)]
         return "\n".join(lines)
 
     def _find_used_registers(self, instructions):
